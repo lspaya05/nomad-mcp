@@ -30,7 +30,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
-          go-version: 1.25.x
+          go-version: 1.26.x
           cache-dependency-path: go.*
       # The test cache cannot see what the go list in archtest reads.
       - run: go test -count=1 ./...
@@ -44,7 +44,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
-          go-version: 1.25.x
+          go-version: 1.26.x
           cache-dependency-path: go.*
       - run: go test -race -count=1 ./...
 
@@ -57,7 +57,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
-          go-version: 1.25.x
+          go-version: 1.26.x
           cache-dependency-path: go.*
       - name: gofmt
         run: |
@@ -88,6 +88,6 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
-          go-version: 1.25.x
+          go-version: 1.26.x
           cache-dependency-path: go.*
       - run: go build ./...

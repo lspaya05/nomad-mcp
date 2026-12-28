@@ -149,11 +149,19 @@ func (e *env) inviteWorker(name, id string, certExpires time.Time) string {
 	return token
 }
 
-func (e *env) joinFrom(id, host string) {
+func (e *env) redeem(id string) {
 	e.t.Helper()
-	body, _ := json.Marshal(contract.JoinRequest{ID: id, Host: host})
-	if w := e.serve(e.request(http.MethodPost, contract.JoinPath(), "", "", bytes.NewReader(body))); w.Code != 200 {
-		e.t.Fatalf("join: %d %s", w.Code, w.Body)
+	if code, body := e.join(id); code != 200 {
+		e.t.Fatalf("join: %d %s", code, body)
+	}
+}
+
+// installed is what a worker sends once it runs with its certificate.
+func (e *env) installed(token, host string) {
+	e.t.Helper()
+	body, _ := json.Marshal(contract.WorkerInstalledRequest{Host: host})
+	if w := e.serve(e.request(http.MethodPost, contract.WorkerInstalledPath(), token, "", bytes.NewReader(body))); w.Code != 204 {
+		e.t.Fatalf("installed: %d %s", w.Code, w.Body)
 	}
 }
 
@@ -183,7 +191,8 @@ func TestCertificateWarning(t *testing.T) {
 	if len(list()) != 0 {
 		t.Fatal("a certificate that nobody redeemed counts")
 	}
-	e.joinFrom(idA, "box.example.ts.net")
+	e.redeem(idA)
+	e.installed(first, "box.example.ts.net")
 	if got := list(); len(got) != 1 || got[0].Host != "box.example.ts.net" || days() != nil {
 		t.Fatalf("40 days ahead: %+v", got)
 	}
@@ -191,9 +200,13 @@ func TestCertificateWarning(t *testing.T) {
 	if d := days(); d == nil || *d != 25 {
 		t.Fatalf("25 days ahead: %v", d)
 	}
-	// A new line on the same host replaces its certificate.
-	e.inviteWorker("w-second", idB, e.clock.Now().Add(365*day))
-	e.joinFrom(idB, "box.example.ts.net")
+	// A redeemed line replaces nothing: the worker may never install it.
+	second := e.inviteWorker("w-second", idB, e.clock.Now().Add(365*day))
+	e.redeem(idB)
+	if got := list(); len(got) != 2 || days() == nil {
+		t.Fatalf("redeemed only: %+v", got)
+	}
+	e.installed(second, "box.example.ts.net")
 	if got := list(); len(got) != 1 || got[0].Client != "w-second" || days() != nil {
 		t.Fatalf("renewed: %+v", got)
 	}

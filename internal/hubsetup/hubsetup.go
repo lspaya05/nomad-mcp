@@ -66,6 +66,8 @@ type Setup struct {
 	Person string
 	// Self is this program, which setup installs as the hub.
 	Self string
+	// Version is this program's release.
+	Version string
 	// Release fetches the release this program claims to be.
 	Release func(context.Context) (Release, error)
 	// PortFree reports whether nothing listens on a TCP address.
@@ -89,6 +91,13 @@ type record struct {
 	Owned  system.Owned    `json:"owned,omitempty"`
 	// Renewing means new certificates are not yet in place everywhere.
 	Renewing bool `json:"renewing,omitempty"`
+	// Version is the newest release that was put here, and Nomad the version of
+	// Nomad. Upgrading means a finished hub is moving to Version.
+	Version   string `json:"version,omitempty"`
+	Nomad     string `json:"nomad,omitempty"`
+	Upgrading bool   `json:"upgrading,omitempty"`
+	// NomadRestart means a running Nomad has not yet taken a new program or unit.
+	NomadRestart bool `json:"nomad_restart,omitempty"`
 }
 
 // The things in record.Made.
@@ -136,7 +145,13 @@ func (s *Setup) steps(rel *Release) []step {
 	return []step{
 		{"user", "the system user " + serviceUsr, []string{madeUser}, s.user},
 		{"nomad", "Nomad " + system.NomadVersion + " at " + system.NomadBinary, []string{madeNomad},
-			func(ctx context.Context, r *record) error { return s.M.InstallNomad(ctx, r.Owned, s.saver(r)) }},
+			func(ctx context.Context, r *record) error {
+				if err := s.M.InstallNomad(ctx, r.Owned, s.saver(r)); err != nil {
+					return err
+				}
+				r.Nomad = system.NomadVersion
+				return nil
+			}},
 		{"program", "the hub program at " + hubBinary, []string{madeHub},
 			func(_ context.Context, r *record) error {
 				data, err := os.ReadFile(s.Self)
@@ -169,6 +184,12 @@ func (s *Setup) Run(ctx context.Context, yes bool) error {
 	if err != nil {
 		return err
 	}
+	if err := s.adopt(&rec); err != nil {
+		return err
+	}
+	if err := s.startUpgrade(ctx, &rec, yes); err != nil {
+		return err
+	}
 	var rel Release
 	steps := s.steps(&rel)
 	var todo []step
@@ -183,7 +204,12 @@ func (s *Setup) Run(ctx context.Context, yes bool) error {
 	if rel, err = s.check(ctx, &rec); err != nil {
 		return fmt.Errorf("nothing was changed: %w", err)
 	}
-	fmt.Fprintln(s.M.Out, "This will create:")
+	if rec.Upgrading {
+		yes = true // asked already
+		fmt.Fprintln(s.M.Out, "This will replace:")
+	} else {
+		fmt.Fprintln(s.M.Out, "This will create:")
+	}
 	for _, st := range todo {
 		fmt.Fprintln(s.M.Out, "  -", st.about)
 	}
@@ -203,6 +229,11 @@ func (s *Setup) Run(ctx context.Context, yes bool) error {
 		}
 		fmt.Fprintln(s.M.Out, "done:", st.about)
 	}
+	if rec.Upgrading {
+		rec.Upgrading = false
+		fmt.Fprintln(s.M.Out, "The hub was upgraded to "+s.Version+".")
+		return s.save(rec)
+	}
 	line, err := s.invite(ctx, &rec, true)
 	if err != nil {
 		return fmt.Errorf("the hub is ready, but making the first code failed (run `sudo pane-cluster-hub invite --worker`): %w", err)
@@ -218,6 +249,9 @@ func (s *Setup) runStep(ctx context.Context, rec *record, st step) error {
 			return nil
 		}
 		return s.fail(when + " " + st.name)
+	}
+	if st.name == "program" {
+		rec.Version = s.Version
 	}
 	for _, m := range st.made {
 		rec.Made[m] = true
@@ -505,7 +539,14 @@ func (s *Setup) server(ctx context.Context, rec *record) error {
 	if err := s.claim(rec, nomadUnit, []byte(deploy.NomadService), 0o644); err != nil {
 		return err
 	}
-	return s.enable(ctx, "nomad")
+	if err := s.enable(ctx, "nomad"); err != nil || !rec.NomadRestart {
+		return err
+	}
+	if _, err := m.Do(ctx, "systemctl", "restart", "nomad"); err != nil {
+		return err
+	}
+	rec.NomadRestart = false
+	return nil
 }
 
 func (s *Setup) enable(ctx context.Context, unit string) error {

@@ -43,6 +43,25 @@ func (m *Machine) Owns(o Owned, p string) bool {
 	return ours && err == nil
 }
 
+// Adopt records the file at p as ours if it holds exactly data.
+func (m *Machine) Adopt(o Owned, p string, data []byte) error {
+	held, err := m.Read(p)
+	if errors.Is(err, fs.ErrNotExist) || err == nil && digest(held) != digest(data) {
+		return nil
+	}
+	if err == nil {
+		o[p] = []string{digest(data)}
+	}
+	return err
+}
+
+// Changed reports whether the file at p was recorded as ours and no longer holds
+// what was written.
+func (m *Machine) Changed(o Owned, p string) bool {
+	exists, ours, err := m.state(o, p)
+	return err == nil && exists && !ours && len(o[p]) > 0
+}
+
 // Claim writes a file that is ours: one that is not there yet, or that holds
 // what we wrote before. It saves the record before it writes.
 func (m *Machine) Claim(o Owned, save func() error, p string, data []byte, mode fs.FileMode) error {

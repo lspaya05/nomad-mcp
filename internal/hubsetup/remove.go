@@ -34,6 +34,17 @@ func (s *Setup) Uninstall(ctx context.Context, yes, deleteData bool) error {
 		}
 	}
 	m := s.M
+	if err := s.adopt(&rec); err != nil {
+		return err
+	}
+	// A service that stays because its unit was changed still uses the data.
+	if deleteData {
+		for _, unit := range []string{hubUnit, nomadUnit} {
+			if m.Changed(rec.Owned, unit) || unit == hubUnit && m.Exists(unit) && !m.Owns(rec.Owned, unit) {
+				return fmt.Errorf("nothing was changed: %s was changed since setup wrote it, so its service would be left using the data; disable the service, remove that file and run this again", unit)
+			}
+		}
+	}
 
 	if rec.Made[madeBridge] {
 		launcher := rec.Home + "/.local/share/pane-cluster/bin/pane-cluster"

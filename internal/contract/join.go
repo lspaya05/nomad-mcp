@@ -10,9 +10,18 @@ func JoinPath() string { return "/v1/join" }
 // JoinRequest names an invite by a value derived from its code.
 type JoinRequest struct {
 	ID string `json:"id"` // 64 lowercase hex digits
-	// Host is the joining machine's tailnet name, so that the hub knows which
-	// worker certificate replaces which.
-	Host string `json:"host,omitempty"`
+}
+
+// RouteWorkerInstalled says that the calling worker runs with its certificate,
+// which replaces the ones its host had.
+const RouteWorkerInstalled = "POST /v1/join/installed" // WorkerInstalledRequest -> no content
+
+// WorkerInstalledPath is the request path of RouteWorkerInstalled.
+func WorkerInstalledPath() string { return "/v1/join/installed" }
+
+// WorkerInstalledRequest names the worker's machine.
+type WorkerInstalledRequest struct {
+	Host string `json:"host"` // its tailnet name
 }
 
 // JoinResponse carries what the inviter sealed for the joining machine.

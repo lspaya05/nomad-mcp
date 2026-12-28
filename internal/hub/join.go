@@ -72,21 +72,21 @@ func (s *Store) AddInvite(ctx context.Context, v Invite, now time.Time) error {
 }
 
 // redeem takes an invite out of the store. One statement, so of two machines
-// that try at once only one gets it. A worker's new certificate replaces the
-// ones its host had.
-func (s *Store) redeem(ctx context.Context, id, host string, now time.Time) ([]byte, error) {
+// that try at once only one gets it.
+func (s *Store) redeem(ctx context.Context, id string, now time.Time) ([]byte, error) {
 	var sealed []byte
-	err := s.tx(ctx, func(tx *sql.Tx) error {
-		var client string
-		err := tx.QueryRowContext(ctx, `DELETE FROM invites WHERE id = ? AND expires_at > ?
-			AND client_id IN (SELECT name FROM clients WHERE revoked = 0) RETURNING client_id, sealed`,
-			id, now.UnixMilli()).Scan(&client, &sealed)
-		if errors.Is(err, sql.ErrNoRows) {
-			return errInvite
-		}
-		if err != nil || host == "" {
-			return err
-		}
+	err := s.db.QueryRowContext(ctx, `DELETE FROM invites WHERE id = ? AND expires_at > ?
+		AND client_id IN (SELECT name FROM clients WHERE revoked = 0) RETURNING sealed`, id, now.UnixMilli()).Scan(&sealed)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, errInvite
+	}
+	return sealed, err
+}
+
+// workerInstalled names the host of a client's certificate and drops the older
+// ones of that host. A client without a certificate changes nothing.
+func (s *Store) workerInstalled(ctx context.Context, client, host string) error {
+	return s.tx(ctx, func(tx *sql.Tx) error {
 		res, err := tx.ExecContext(ctx, "UPDATE certificates SET host = ? WHERE client_id = ?", host, client)
 		if err != nil {
 			return err
@@ -97,10 +97,19 @@ func (s *Store) redeem(ctx context.Context, id, host string, now time.Time) ([]b
 		_, err = tx.ExecContext(ctx, "DELETE FROM certificates WHERE host = ? AND client_id != ?", host, client)
 		return err
 	})
-	if err != nil {
+}
+
+// workerInstalled serves contract.RouteWorkerInstalled.
+func (h *Hub) workerInstalled(w http.ResponseWriter, r *http.Request, clientID string) (any, error) {
+	r.Body = http.MaxBytesReader(w, r.Body, 1<<10)
+	var req contract.WorkerInstalledRequest
+	if err := readJSON(r.Body, &req); err != nil {
 		return nil, err
 	}
-	return sealed, nil
+	if req.Host == "" || len(req.Host) > maxHostBytes {
+		return nil, contract.NewError(contract.CodeInvalidArgument, "the host name is missing or too long")
+	}
+	return nil, h.store.workerInstalled(r.Context(), clientID, req.Host)
 }
 
 var (
@@ -140,14 +149,11 @@ func (h *Hub) join(w http.ResponseWriter, r *http.Request) (any, error) {
 	if err := readJSON(r.Body, &req); err != nil {
 		return nil, err
 	}
-	if len(req.Host) > maxHostBytes {
-		return nil, contract.NewError(contract.CodeInvalidArgument, "the host name is too long")
-	}
 	now := h.clock.Now()
 	// The right code is always looked up: a limit on everyone would let any
 	// device on the tailnet keep the owner from joining.
 	if id, bad := hex.DecodeString(req.ID); bad == nil && len(id) == 32 {
-		sealed, err := h.store.redeem(context.WithoutCancel(r.Context()), req.ID, req.Host, now)
+		sealed, err := h.store.redeem(context.WithoutCancel(r.Context()), req.ID, now)
 		if err == nil {
 			return contract.JoinResponse{Sealed: sealed}, nil
 		}

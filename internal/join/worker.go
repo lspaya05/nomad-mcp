@@ -88,6 +88,14 @@ func (c *Client) dockerPackage() (name string, args [][]string, ok bool) {
 
 // planWorker checks, without root and without changing anything, that this
 // computer can run tests.
+// nomadThere says why the Nomad found on this computer stops the setup.
+func (c *Client) nomadThere(rec workerRecord, found string) error {
+	if len(rec.Owned[found]) > 0 {
+		return fmt.Errorf("%s was changed since pane-cluster wrote it, so it is not written over; move it away, outside %s, and run the same line again", found, system.NomadDir)
+	}
+	return fmt.Errorf("Nomad is already here (%s) and pane-cluster did not install it, so it is left alone", found)
+}
+
 func (c *Client) planWorker(ctx context.Context) (workerPlan, error) {
 	var plan workerPlan
 	m := c.M
@@ -114,7 +122,7 @@ func (c *Client) planWorker(ctx context.Context) (workerPlan, error) {
 		return plan, err
 	}
 	if found := m.ForeignNomad(ctx, rec.Owned, rec.Made); found != "" {
-		return plan, fmt.Errorf("Nomad is already here (%s) and pane-cluster did not install it, so it is left alone", found)
+		return plan, c.nomadThere(rec, found)
 	}
 	fmt.Fprintf(m.Out, "memory: %d MB, of which %d MB stay free for Pane\n", total, plan.ReservedMB)
 	if total-plan.ReservedMB < largeJobMB {
@@ -176,7 +184,7 @@ func (c *Client) WorkerSetup(ctx context.Context, input []byte) error {
 		return err
 	}
 	if found := m.ForeignNomad(ctx, rec.Owned, rec.Made); found != "" {
-		return fmt.Errorf("Nomad is already here (%s), so it is left alone", found)
+		return c.nomadThere(rec, found)
 	}
 	save := func() error { return m.WriteJSON(workerFile, rec, 0o644) }
 	rec.Made = true

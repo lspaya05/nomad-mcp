@@ -4,11 +4,13 @@ package join
 
 import (
 	"encoding/json"
+	"os"
 	"slices"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/lspaya05/nomad-mcp/internal/hub"
 	"github.com/lspaya05/nomad-mcp/internal/system"
 )
 
@@ -246,5 +248,62 @@ func TestWorkerCertificateWarning(t *testing.T) {
 		if (err != nil) != warns || warns && !strings.Contains(err.Error(), "invite --worker") {
 			t.Errorf("%d days ahead: %v", days, err)
 		}
+	}
+}
+
+// A changed file stops the worker setup with a way forward, which works.
+func TestChangedNomadConfig(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t)
+	_, b := e.invite(true)
+	input, err := json.Marshal(workerInput{Bundle: b, Plan: workerPlan{ReservedMB: 4096}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := e.client.M
+	if err := e.client.WorkerSetup(t.Context(), input); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Write(nomadConfig, []byte("edited"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	err = e.client.WorkerSetup(t.Context(), input)
+	if err == nil || !strings.Contains(err.Error(), "was changed") || !strings.Contains(err.Error(), "run the same line again") {
+		t.Fatalf("got %v", err)
+	}
+	if err := os.Rename(m.Path(nomadConfig), m.Path("/etc/nomad.hcl.mine")); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.client.WorkerSetup(t.Context(), input); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// The hub drops a host's older certificate only once the new one is installed.
+func TestOnlyAnInstalledWorkerIsReported(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t)
+	installed := func() bool {
+		t.Helper()
+		certs, err := e.store.Certificates(t.Context(), time.Now())
+		if err != nil {
+			t.Fatal(err)
+		}
+		return slices.ContainsFunc(certs, func(c hub.Cert) bool { return c.Host == "box.example.ts.net" })
+	}
+	e.fail["sudo"] = true
+	code, _ := e.invite(true)
+	if err := e.join(code); err == nil {
+		t.Fatal("no error")
+	}
+	if installed() {
+		t.Fatal("a failed setup was reported as installed")
+	}
+	e.fail["sudo"] = false
+	if err := e.join(code); err != nil {
+		t.Fatalf("the same line: %v", err)
+	}
+	if !installed() {
+		t.Fatalf("the hub was not told: %s", e.out.String())
 	}
 }

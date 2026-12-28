@@ -15,6 +15,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"time"
 
 	"github.com/lspaya05/nomad-mcp/internal/contract"
@@ -147,7 +148,7 @@ func (c *Client) Join(ctx context.Context, text string) error {
 	}
 
 	if !resumed {
-		if bundle, err = c.redeem(ctx, code, tailnet.Name); err != nil {
+		if bundle, err = c.redeem(ctx, code); err != nil {
 			return err
 		}
 		if err := c.writePending(text, bundle); err != nil {
@@ -157,15 +158,50 @@ func (c *Client) Join(ctx context.Context, text string) error {
 	if err := c.apply(ctx, bundle, rel, worker && bundle.Worker(), plan); err != nil {
 		return fmt.Errorf("%w\nFix this and run the same line again. If that says the code is not valid, run `sudo pane-cluster-hub invite` on the Pi for a new one", err)
 	}
+	if worker && bundle.Worker() {
+		if err := c.confirmWorker(ctx, bundle, tailnet.Name); err != nil {
+			fmt.Fprintln(c.M.Out, "note: the hub was not told that the worker is installed, so it may still warn about an older certificate:", err)
+		}
+	}
 	return os.Remove(c.pendingFile())
 }
 
+// confirmWorker tells the hub that this machine runs with its new certificate.
+func (c *Client) confirmWorker(ctx context.Context, b invite.Bundle, host string) error {
+	ctx, cancel := context.WithTimeout(ctx, time.Minute)
+	defer cancel()
+	body, err := json.Marshal(contract.WorkerInstalledRequest{Host: host})
+	if err != nil {
+		return err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, b.Hub+contract.WorkerInstalledPath(), bytes.NewReader(body))
+	if err != nil {
+		return err
+	}
+	req.Header.Set(contract.HeaderContentType, contract.ContentTypeJSON)
+	req.Header.Set(contract.HeaderAuthorization, contract.BearerPrefix+b.Token)
+	req.Header.Set(contract.HeaderProtocol, strconv.Itoa(contract.Protocol))
+	client := &http.Client{
+		Transport:     c.M.Transport,
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusNoContent {
+		return fmt.Errorf("the hub answered HTTP %d", resp.StatusCode)
+	}
+	return nil
+}
+
 // redeem spends the code for the bundle sealed under it.
-func (c *Client) redeem(ctx context.Context, code invite.Code, host string) (invite.Bundle, error) {
+func (c *Client) redeem(ctx context.Context, code invite.Code) (invite.Bundle, error) {
 	var none invite.Bundle
 	ctx, cancel := context.WithTimeout(ctx, time.Minute)
 	defer cancel()
-	body, err := json.Marshal(contract.JoinRequest{ID: code.ID(), Host: host})
+	body, err := json.Marshal(contract.JoinRequest{ID: code.ID()})
 	if err != nil {
 		return none, err
 	}

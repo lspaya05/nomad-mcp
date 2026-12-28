@@ -131,7 +131,7 @@ func newPi(t *testing.T) *pi {
 		}
 	}
 	p.setup = &Setup{
-		M: machine, Person: "sam", Self: self, Now: func() time.Time { return testNow },
+		M: machine, Person: "sam", Self: self, Version: "v1.0.0", Now: func() time.Time { return testNow },
 		Release:  func(context.Context) (Release, error) { return p.rel, nil },
 		PortFree: func(addr string) bool { return !p.ports[addr] },
 	}
@@ -864,5 +864,185 @@ func TestDoctorWarnsAboutAWorkersCertificate(t *testing.T) {
 	if err := p.setup.Doctor(t.Context()); err == nil || !strings.Contains(p.out.String(), "box.example.ts.net") ||
 		!strings.Contains(p.out.String(), "invite --worker") {
 		t.Fatalf("doctor: %v\n%s", err, p.out.String())
+	}
+}
+
+// newer makes the line come from another release, with its program and image.
+func (p *pi) newer(version string) {
+	p.t.Helper()
+	p.setup.Version = version
+	p.setup.Self = filepath.Join(p.t.TempDir(), "self")
+	if err := os.WriteFile(p.setup.Self, []byte("hub program "+version), 0o755); err != nil {
+		p.t.Fatal(err)
+	}
+	p.rel.image = strings.ReplaceAll(image, "a", "b")
+}
+
+func (p *pi) hubProgram() string {
+	data, _ := p.setup.M.Read(hubBinary)
+	return string(data)
+}
+
+func TestUpgradeByTheSetupLine(t *testing.T) {
+	t.Parallel()
+	for name, broken := range map[string]string{"at once": "", "after a failed job": "profile=large", "after a failed stop": "stop pane-cluster-hub"} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			p := newPi(t)
+			if err := p.up(true); err != nil {
+				t.Fatal(err)
+			}
+			m := p.setup.M
+			if err := m.Write(dataDir+"/hub.db", []byte("clients and runs"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			before := p.files()
+			p.newer("v1.1.0")
+			p.cmds, p.broken = nil, broken
+			p.out.Reset()
+			err := p.up(true)
+			if broken != "" {
+				if err == nil {
+					t.Fatal("the failure went unnoticed")
+				}
+				err = p.up(true)
+			}
+			if err != nil {
+				t.Fatal(err, p.out.String())
+			}
+			p.finished()
+			if p.hubProgram() != "hub program v1.1.0" || !strings.Contains(p.out.String(), "upgraded to v1.1.0") {
+				t.Errorf("program %q:\n%s", p.hubProgram(), p.out.String())
+			}
+			if data, _ := m.Read(rootDir + "/before-v1.1.0/hub.db"); string(data) != "clients and runs" {
+				t.Errorf("backup %q", data)
+			}
+			changes := strings.Join(p.changes(), "\n")
+			if !strings.Contains(changes, "stop pane-cluster-hub") || !strings.Contains(changes, "image="+p.rel.image) {
+				t.Errorf("changes:\n%s", changes)
+			}
+			// Nothing that does not need it is made again, and no code is spent.
+			for _, unwanted := range []string{"tls ", "gossip", "token create", "invite-store", "useradd", "restart nomad"} {
+				if strings.Contains(changes, unwanted) {
+					t.Errorf("an upgrade ran %q:\n%s", unwanted, changes)
+				}
+			}
+			for path, content := range p.files() {
+				kept := strings.HasSuffix(path, ".pem") || strings.HasSuffix(path, ".token") || path == dataDir+"/hub.db" || path == nomadDir+"/nomad.hcl"
+				if kept && before[path] != content {
+					t.Errorf("%s changed", path)
+				}
+			}
+			// The same line again does nothing, and an older one is refused.
+			p.cmds = nil
+			if err := p.up(true); err != nil || len(p.changes()) != 0 {
+				t.Fatalf("rerun: %v %q", err, p.changes())
+			}
+			p.newer("v1.0.0")
+			if err := p.up(true); err == nil || !strings.Contains(err.Error(), "older") || len(p.changes()) != 0 {
+				t.Fatalf("older: %v %q", err, p.changes())
+			}
+			if err := p.setup.Uninstall(t.Context(), true, true); err != nil {
+				t.Fatal(err)
+			}
+			if m.Exists(hubBinary) || m.Exists(rootDir) {
+				t.Error("something was left")
+			}
+		})
+	}
+}
+
+// A changed Nomad unit is taken by restarting Nomad.
+func TestUpgradeRestartsAChangedNomad(t *testing.T) {
+	t.Parallel()
+	p := newPi(t)
+	if err := p.up(true); err != nil {
+		t.Fatal(err)
+	}
+	// What an older release wrote there.
+	rec, err := p.setup.load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := p.setup.claim(&rec, nomadUnit, []byte("an older unit"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	p.newer("v1.1.0")
+	p.cmds, p.broken = nil, "restart nomad"
+	if err := p.up(true); err == nil {
+		t.Fatal("the failure went unnoticed")
+	}
+	p.cmds = nil
+	if err := p.up(true); err != nil {
+		t.Fatal(err, p.out.String())
+	}
+	if !slices.Contains(p.changes(), "systemctl restart nomad") {
+		t.Errorf("not restarted: %q", p.changes())
+	}
+}
+
+// The manual upgrade puts the program there itself; setup still knows it.
+func TestUpgradedByHand(t *testing.T) {
+	t.Parallel()
+	byHand := func(t *testing.T) *pi {
+		p := newPi(t)
+		if err := p.up(true); err != nil {
+			t.Fatal(err)
+		}
+		p.newer("v1.1.0")
+		if err := p.setup.M.Write(hubBinary, []byte("hub program v1.1.0"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	for name, remove := range map[string]bool{"keeping data": false, "deleting it": true} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			p := byHand(t)
+			if err := p.setup.Uninstall(t.Context(), true, remove); err != nil {
+				t.Fatal(err)
+			}
+			if p.setup.M.Exists(hubBinary) == remove {
+				t.Errorf("program left: %v", !remove)
+			}
+			if err := p.up(true); err != nil {
+				t.Fatal(err, p.out.String())
+			}
+			p.finished()
+		})
+	}
+	t.Run("then the line", func(t *testing.T) {
+		t.Parallel()
+		p := byHand(t)
+		p.cmds = nil
+		if err := p.up(true); err != nil {
+			t.Fatal(err, p.out.String())
+		}
+		if !strings.Contains(strings.Join(p.changes(), "\n"), "image="+p.rel.image) {
+			t.Errorf("the jobs were not updated: %q", p.changes())
+		}
+	})
+}
+
+func TestEditedUnitKeepsTheData(t *testing.T) {
+	t.Parallel()
+	for _, unit := range []string{hubUnit, nomadUnit} {
+		t.Run(filepath.Base(unit), func(t *testing.T) {
+			t.Parallel()
+			p := newPi(t)
+			if err := p.up(true); err != nil {
+				t.Fatal(err)
+			}
+			if err := p.setup.M.Write(unit, []byte("edited"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			p.cmds = nil
+			if err := p.setup.Uninstall(t.Context(), true, true); err == nil || !strings.Contains(err.Error(), unit) {
+				t.Fatalf("got %v", err)
+			}
+			if len(p.changes()) != 0 || !p.setup.M.Exists(dataDir) || !p.setup.M.Exists(hubBinary) || !p.setup.M.Exists(rootDir) {
+				t.Errorf("changed: %q", p.changes())
+			}
+		})
 	}
 }

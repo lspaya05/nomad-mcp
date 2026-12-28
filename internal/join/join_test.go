@@ -244,10 +244,14 @@ func (e *env) invite(worker bool) (string, invite.Bundle) {
 	if worker {
 		b.Server, b.CA, b.Cert, b.Key = "100.64.0.1:4647", "CA PEM", certificate(e.t, time.Now().AddDate(1, 0, 0)), "KEY PEM"
 	}
+	var certExpires time.Time
+	if worker {
+		certExpires = time.Now().AddDate(1, 0, 0)
+	}
 	sealed, err := code.Seal(b)
 	if err == nil {
 		err = e.store.AddInvite(e.t.Context(), hub.Invite{Client: name, TokenHash: hub.TokenHash(b.Token), ID: code.ID(),
-			Sealed: sealed, Expires: time.Now().Add(invite.TTL)}, time.Now())
+			Sealed: sealed, Expires: time.Now().Add(invite.TTL), CertExpires: certExpires}, time.Now())
 	}
 	if err != nil {
 		e.t.Fatal(err)

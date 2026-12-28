@@ -415,6 +415,8 @@ gh release edit v0.1.0 --draft=false
 
 ## Upgrading the hub
 
+**If `pane-cluster-hub setup` made your hub, paste the [setup line](../README.md#setup) again once a newer release is out.** It asks, stops the hub, copies the database to `/var/lib/pane-cluster-root/before-VERSION`, replaces the program, the units and the test jobs, and starts the hub. Certificates, tokens, clients, run history and the Nomad server's config stay as they are, and a line from an older release is refused. The commands below are for a hub set up by hand.
+
 **Upgrade the hub first.** It accepts its own protocol version and the one before (a bridge that sends none counts as version 1), so older bridges keep working while you update the hosts. A client outside that range gets `PROTOCOL_UNSUPPORTED`. Before a hub upgrade that drops a protocol, `hosts` must show no host that still needs it.
 
 A new hub that changes the database first copies it to `hub.db.vN.bak` in the data directory (`N` is the old schema version). Take your own copy too, with the hub stopped:

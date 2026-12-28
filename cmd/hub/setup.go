@@ -71,7 +71,7 @@ func manage(ctx context.Context, verb string, args []string, stderr io.Writer) e
 	}
 	env := &install.Env{GOOS: runtime.GOOS, GOARCH: runtime.GOARCH, Getenv: os.Getenv, Keys: keys, Releases: install.DefaultReleases, Out: stderr}
 	setup := &hubsetup.Setup{
-		M: machine, Person: os.Getenv("SUDO_USER"), Self: self, Now: time.Now,
+		M: machine, Person: os.Getenv("SUDO_USER"), Self: self, Version: version.Version, Now: time.Now,
 		Release: func(ctx context.Context) (hubsetup.Release, error) {
 			r, err := env.Fetch(ctx, version.Version)
 			if err != nil {

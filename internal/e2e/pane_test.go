@@ -13,15 +13,23 @@ import (
 )
 
 // world is a stand-in for Pane on the lead's machine and one worker machine,
-// answering runpane commands in the shapes of its contract. Next to the run's
-// Panes it always has terminals that belong to someone else.
+// answering runpane commands as Pane v2.4.294 does. Next to the run's Panes it
+// always has terminals that belong to someone else. Each rule names the source
+// it follows:
+//
+//	ipc   main/src/ipc/runpane.ts
+//	cli   packages/runpane/src/localControl.ts
+//	orch  main/src/services/orchestrationSessionManager.ts
+//	term  main/src/services/terminalPanelManager.ts
 type world struct {
 	mu    sync.Mutex
 	panes map[string]*paneState
 	next  int
 
-	// creates counts the Panes made for each name.
+	// creates counts the Panes made for each name, sends the task files that
+	// reached each tab's input.
 	creates map[string]int
+	sends   map[string]int
 	// violations are commands that touched a terminal they must not.
 	violations []string
 
@@ -30,32 +38,46 @@ type world struct {
 	association string // an association error code for new Panes
 	unreachable bool
 	closeFails  bool
-	setup       bool   // new Panes have no agent tab until finishSetup
-	onCreate    func() // runs after a create took effect, before it answers
-	late        string // state of a lateCreations entry for every unknown name
+	setup       bool   // setup outlasts the create, so the agent has no tab until finishSetup
+	late        bool   // the Pane does not exist yet when the create gives up waiting
+	noJoin      bool   // the CLI ends after the daemon made the Pane and before it records the member
+	onCreate    func() // runs after the daemon made the Pane, before the CLI has its answer
+	lateState   string // state of a lateCreations entry for every unknown name
+	queued      []func()
+	// ended reports whether a run is over; its task must not be sent then.
+	ended func(run string) bool
 }
 
 type paneState struct {
 	id, name, head string
 	ours           bool // made by a create
+	member         bool // recorded in the lead's Session
 	pending        bool // setup runs, so there is no agent tab yet
+	agentFailed    bool // the agent's tab could not be started
 	panels         map[string]*panelState
 }
 
+// panelState is a tab. The zero value of the three flags is a running one.
 type panelState struct {
-	agent   string
-	running bool
-	inputs  []string
-	report  string
+	agent string
+	// uninitialized: Pane has no terminal for the tab, as after an app restart.
+	uninitialized bool
+	exited        bool // the agent quit to its shell
+	paused        bool
+	inputs        []string
+	report        string
 }
+
+// running is ipc panelToSummary: initialized and the launched command not exited.
+func (p *panelState) running() bool { return !p.uninitialized && !p.exited }
 
 var shas = strings.Repeat("ab", 20)
 
 func newWorld() *world {
-	w := &world{panes: map[string]*paneState{}, creates: map[string]int{}}
+	w := &world{panes: map[string]*paneState{}, creates: map[string]int{}, sends: map[string]int{}}
 	// Someone else's work on the same machine.
 	w.panes["pane-other"] = &paneState{id: "pane-other", name: "unrelated", head: shas, panels: map[string]*panelState{
-		"panel-other": {agent: "codex", running: true},
+		"panel-other": {agent: "codex"},
 	}}
 	return w
 }
@@ -78,26 +100,31 @@ func (w *world) Run(_ context.Context, args ...string) ([]byte, error) {
 	if strings.HasPrefix(line, "agent-context ") {
 		return reply(obj{"ok": true, "command": obj{"name": "machines save"}})
 	}
+	// The overview is read from this computer's own store, so it answers while
+	// the other machine does not: a member there is listed as unreachable, with
+	// no tabs (orch readRemotePaneOverview). Only members are listed.
 	if strings.HasPrefix(line, "sessions overview ") {
-		var panes []any
+		panes := []any{}
 		for _, id := range slices.Sorted(maps.Keys(w.panes)) {
 			p := w.panes[id]
-			if !p.ours || (w.association != "") {
+			if !p.member {
 				continue
 			}
+			panels := []any{}
 			state := "online"
 			if w.unreachable {
-				state = "offline"
-			}
-			entry := obj{"paneId": p.id, "machine": obj{"label": "box", "state": state}}
-			var panels []any
-			for panelID, panel := range p.panels {
-				if panel.report != "" {
-					panels = append(panels, obj{"panelId": panelID, "report": obj{"state": panel.report, "summary": "s"}})
+				state = "unreachable"
+			} else {
+				for panelID, panel := range p.panels {
+					entry := obj{"panelId": panelID, "initialized": !panel.uninitialized}
+					if panel.report != "" {
+						entry["report"] = obj{"state": panel.report, "summary": "s"}
+					}
+					panels = append(panels, entry)
 				}
 			}
-			entry["panels"] = panels
-			panes = append(panes, entry)
+			panes = append(panes, obj{"paneId": p.id, "name": p.name, "missing": false,
+				"machine": obj{"id": "m1", "label": "box", "state": state}, "panels": panels})
 		}
 		return reply(obj{"ok": true, "panes": panes})
 	}
@@ -117,21 +144,27 @@ func (w *world) Run(_ context.Context, args ...string) ([]byte, error) {
 		}
 	case strings.HasPrefix(line, "workspace box panes create "):
 		return w.create(flag("--name"), flag("--base-branch"), flag("--agent"))
+	// ipc runpane:panes:list: every unarchived Pane, and the creations that
+	// outlasted their caller's wait and have no Pane yet.
 	case strings.HasPrefix(line, "workspace box panes list "):
 		var panes []any
 		for _, id := range slices.Sorted(maps.Keys(w.panes)) {
 			p := w.panes[id]
-			panes = append(panes, obj{"paneId": p.id, "name": p.name, "worktreePath": "/w/" + p.id})
+			panes = append(panes, obj{"id": p.id, "paneId": p.id, "name": p.name, "worktreePath": "/w/" + p.id})
 		}
 		out := obj{"ok": true, "panes": panes}
-		if w.late != "" {
-			var late []any
+		var late []any
+		if w.lateState != "" {
 			for name := range w.creates {
-				late = append(late, obj{"name": name, "state": w.late})
+				late = append(late, obj{"name": name, "repoId": 1, "state": w.lateState})
 			}
+		}
+		if late != nil {
 			out["lateCreations"] = late
 		}
 		return reply(out)
+	// ipc runpane:panels:list: agentTab is at the top, and only while the Pane
+	// has no agent tab (missingAgentTabs). The dock shell is marked.
 	case strings.HasPrefix(line, "workspace box panels list "):
 		p, ok := w.panes[flag("--pane")]
 		if !ok {
@@ -140,27 +173,57 @@ func (w *world) Run(_ context.Context, args ...string) ([]byte, error) {
 		panels := []any{}
 		for _, id := range slices.Sorted(maps.Keys(p.panels)) {
 			panel := p.panels[id]
-			panels = append(panels, obj{"panelId": id, "agentType": panel.agent, "running": panel.running})
+			entry := obj{"panelId": id, "initialized": !panel.uninitialized, "running": panel.running()}
+			if panel.agent != "" {
+				entry["agentType"] = panel.agent
+			} else {
+				entry["dock"] = true
+			}
+			if panel.paused {
+				entry["paused"] = obj{"at": "2026-01-01T00:00:00Z", "by": "user"}
+			}
+			panels = append(panels, entry)
 		}
-		return reply(obj{"ok": true, "panels": panels})
+		out := obj{"ok": true, "panels": panels}
+		switch {
+		case p.pending:
+			out["agentTab"], out["agentTabReason"] = "pending", "This Pane is still being set up."
+		case p.agentFailed:
+			out["agentTab"], out["agentTabReason"] = "failed", "The agent was not started: setup failed"
+		}
+		return reply(out)
 	case strings.HasPrefix(line, "workspace box panels wait "):
 		return reply(obj{"ok": true, "matched": true})
+	// ipc runpane:panels:submit refuses a terminal that is not initialized.
 	case strings.HasPrefix(line, "workspace box panels submit "):
 		p, panel := w.panel(flag("--panel"))
-		if panel == nil || !p.ours {
+		if panel == nil {
+			break
+		}
+		if !p.ours {
 			w.violations = append(w.violations, line)
 			break
+		}
+		if panel.uninitialized {
+			break
+		}
+		if w.ended != nil && w.ended(p.name) {
+			w.violations = append(w.violations, "task sent for an ended run: "+line)
 		}
 		data, err := os.ReadFile(flag("--input-file"))
 		if err != nil {
 			return nil, err
 		}
 		panel.inputs = append(panel.inputs, string(data))
+		w.sends[flag("--panel")]++
 		return reply(obj{"ok": true})
+	// ipc runpane:panels:close removes the tab once its PTY is torn down. The
+	// processes are reaped afterwards (term finishDestroyTerminal), which no
+	// runpane command shows.
 	case strings.HasPrefix(line, "workspace box panels close "):
 		p, panel := w.panel(flag("--panel"))
 		if panel == nil {
-			return reply(obj{"ok": true, "alreadyClosed": true})
+			return reply(obj{"ok": true, "closed": false, "alreadyClosed": true})
 		}
 		if !p.ours || panel.agent == "" {
 			w.violations = append(w.violations, line)
@@ -175,7 +238,9 @@ func (w *world) Run(_ context.Context, args ...string) ([]byte, error) {
 	return []byte(`{"ok":false,"error":{"code":"UNEXPECTED","message":"unexpected"}}`), errors.New("exit")
 }
 
-// create makes a Pane with the agent's tab and a shell that is not the agent's.
+// create is ipc createPaneItem as cli runPanesCreate sees it from another
+// machine. The CLI records the member only once the daemon has answered, and
+// only for an item with a Pane (cli joinRemoteMembers).
 func (w *world) create(name, base, agent string) ([]byte, error) {
 	w.next++
 	id, panelID := fmt.Sprintf("pane-%d", w.next), fmt.Sprintf("panel-%d", w.next)
@@ -183,27 +248,40 @@ func (w *world) create(name, base, agent string) ([]byte, error) {
 	if head == "" {
 		head = base
 	}
-	p := &paneState{id: id, name: name, head: head, ours: true, panels: map[string]*panelState{
-		"shell-" + id: {running: true},
-	}}
-	item := obj{"ok": true, "paneId": id, "readiness": obj{"ok": true},
-		"association": obj{"sessionId": "lead", "ok": true, "machine": "box"}}
-	if w.setup {
-		item["agentTab"], p.pending = "pending", true
-	} else {
-		p.panels[panelID] = &panelState{agent: agent, running: true}
-		item["panelId"] = panelID
+	// The dock shell is not the agent's tab.
+	p := &paneState{id: id, name: name, head: head, ours: true, panels: map[string]*panelState{"shell-" + id: {}}}
+	w.creates[name]++
+	if w.late {
+		// ipc createLateItem: no Pane ID. The Pane appears later, by itself.
+		p.pending = true
+		w.queued = append(w.queued, func() { w.panes[id] = p })
+		w.lateState = "pending"
+		return reply(obj{"ok": false, "items": []any{obj{"ok": false, "index": 0, "name": name, "agentTab": "pending",
+			"error": obj{"code": "ERR_PANE_CREATE_TIMEOUT", "message": "still being created"}}}})
 	}
-	if w.association != "" {
-		item["association"] = obj{"sessionId": "lead", "ok": false, "machine": "box", "code": w.association}
+	item := obj{"ok": true, "paneId": id, "pinned": false}
+	if w.setup {
+		// ipc createPaneItem, setup still running: no tab ID, no readiness.
+		p.pending, item["agentTab"] = true, "pending"
+	} else {
+		p.panels[panelID] = &panelState{agent: agent}
+		item["panelId"], item["readiness"] = panelID, obj{"ok": true}
 	}
 	w.panes[id] = p
-	w.creates[name]++
 	if hook := w.onCreate; hook != nil {
 		w.onCreate = nil
 		w.mu.Unlock()
 		hook()
 		w.mu.Lock()
+	}
+	if w.noJoin {
+		return nil, errors.New("signal: killed")
+	}
+	if w.association != "" {
+		item["association"] = obj{"sessionId": "lead", "ok": false, "machine": "box", "code": w.association}
+	} else {
+		p.member = true
+		item["association"] = obj{"sessionId": "lead", "ok": true, "machine": "box"}
 	}
 	return reply(obj{"ok": true, "items": []any{item}})
 }
@@ -223,7 +301,22 @@ func (w *world) set(f func()) {
 	f()
 }
 
-// agentTabs returns the running agent tabs of Panes made for a run.
+// restartApp is Pane restarting: no tab has a terminal until it is resumed, and
+// what it knew about tabs still coming is gone (ipc missingAgentTabs).
+func (w *world) restartApp(initialized bool) {
+	w.set(func() {
+		for _, p := range w.panes {
+			if p.ours {
+				for _, panel := range p.panels {
+					panel.uninitialized = !initialized
+				}
+			}
+		}
+	})
+}
+
+// agentTabs returns the agent tabs of Panes made for a run that have an agent,
+// or could get one back.
 func (w *world) agentTabs() []*panelState {
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -231,9 +324,10 @@ func (w *world) agentTabs() []*panelState {
 }
 
 func (w *world) agentTabsLocked() (tabs []*panelState) {
-	for _, p := range w.panes {
+	for _, id := range slices.Sorted(maps.Keys(w.panes)) {
+		p := w.panes[id]
 		for _, panel := range p.panels {
-			if p.ours && panel.agent != "" && panel.running {
+			if p.ours && panel.agent != "" && !panel.exited {
 				tabs = append(tabs, panel)
 			}
 		}
@@ -247,14 +341,19 @@ func (w *world) report(state string) {
 	}
 }
 
-// finishSetup gives Panes made during setup their agent tab.
+// finishSetup makes the late Panes and gives Panes made during setup their agent
+// tab (ipc launchAgentAfterSetup).
 func (w *world) finishSetup() {
 	w.set(func() {
-		w.setup = false
+		w.setup, w.late = false, false
+		for _, f := range w.queued {
+			f()
+		}
+		w.queued, w.lateState = nil, ""
 		for _, p := range w.panes {
 			if p.pending {
 				p.pending = false
-				p.panels["panel-"+strings.TrimPrefix(p.id, "pane-")] = &panelState{agent: "codex", running: true}
+				p.panels["panel-"+strings.TrimPrefix(p.id, "pane-")] = &panelState{agent: "codex"}
 			}
 		}
 	})

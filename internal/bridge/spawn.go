@@ -330,8 +330,22 @@ func (w *worker) launch(ctx context.Context) error {
 		w.Log.Warn("spawn cannot start", "run", w.claim.RunID, "error", err)
 		return w.end(ctx, contract.EndExited, "nothing was started: "+err.Error())
 	}
+	recorded := w.Clock.Now()
 	if err := w.update(ctx, contract.UpdateRequest{Step: contract.StepCreating}); err != nil {
 		return err
+	}
+	// Renewed just before the call: a bridge that stalled must not create a Pane
+	// for a run that another has since given up on.
+	claim, err := w.Hub.Claim(ctx, w.claim.RunID, contract.ClaimRequest{Holder: w.holder})
+	switch {
+	case err != nil:
+		return err
+	case claim.State == contract.StateCanceling:
+		return w.end(ctx, contract.EndExited, "canceled")
+	case claim.State != contract.StateRunning:
+		return nil
+	case w.Clock.Now().Sub(recorded) >= contract.ClaimLease:
+		return w.end(ctx, contract.EndExited, "nothing was started: this bridge stalled before it could create the pane")
 	}
 	item, err := p.create(ctx, w.claim.RunID, base)
 	if err != nil {
@@ -341,11 +355,9 @@ func (w *worker) launch(ctx context.Context) error {
 		return w.note(ctx, "Pane did not confirm the create; looking for the pane")
 	}
 	p.paneID, p.panelID = item.PaneID, item.PanelID
-	if !item.pending() {
-		if err := p.associated(item); err != nil {
-			// The create answer names the pane as this run's own.
-			return w.abort(ctx, contract.UpdateRequest{Step: contract.StepCreated, PaneID: item.PaneID, PanelID: item.PanelID}, err)
-		}
+	if err := p.associated(item); err != nil {
+		// The create answer names the pane as this run's own.
+		return w.abort(ctx, contract.UpdateRequest{Step: contract.StepCreated, PaneID: item.PaneID, PanelID: item.PanelID}, err)
 	}
 	created := contract.UpdateRequest{Step: contract.StepCreated, PaneID: item.PaneID, PanelID: item.PanelID}
 	if err := w.update(ctx, created); err != nil || item.pending() {
@@ -358,7 +370,8 @@ func (w *worker) launch(ctx context.Context) error {
 }
 
 // find looks for the Pane of a launch whose answer never arrived. The run ID is
-// its name. It is adopted only if this Session shows it on the run's machine.
+// its name. It is given the task only if this Session shows it on the run's
+// machine.
 func (w *worker) find(ctx context.Context) error {
 	p := w.pane
 	var out struct {
@@ -396,19 +409,27 @@ func (w *worker) find(ctx context.Context) error {
 		return w.note(ctx, "looking for the pane")
 	}
 	p.paneID = ids[0]
+	mine, err := p.overview(ctx)
+	if err != nil {
+		return errors.Join(err, w.note(ctx, "cannot read this Session's overview"))
+	}
+	if len(mine) == 0 {
+		// Pane records a member of a Session on another machine only once its
+		// create has answered, so this one never will be. It gets no task.
+		if w.claim.State == contract.StateCanceling {
+			if err := w.update(ctx, contract.UpdateRequest{Step: contract.StepCreated, PaneID: p.paneID}); err != nil {
+				return err
+			}
+			return w.close(ctx, "canceled")
+		}
+		return w.abort(ctx, contract.UpdateRequest{Step: contract.StepCreated, PaneID: p.paneID},
+			errors.New("the pane's setup was slow or the create answer was lost, so it never joined this Session; a new request_id starts over"))
+	}
 	if err := p.member(ctx); err != nil {
 		w.Log.Warn("spawn pane not adopted", "run", w.claim.RunID, "error", err)
-		return w.note(ctx, "a pane has this run's name but this Session does not show it; it is not touched")
+		return w.note(ctx, "a pane has this run's name but this Session does not show it as expected; it is not touched")
 	}
-	panel, err := p.agentPanel(ctx)
-	switch {
-	case errors.Is(err, errSetupRunning):
-		panel = ""
-	case err != nil:
-		return err
-	}
-	p.panelID = panel
-	if err := w.update(ctx, contract.UpdateRequest{Step: contract.StepCreated, PaneID: p.paneID, PanelID: panel}); err != nil {
+	if err := w.update(ctx, contract.UpdateRequest{Step: contract.StepCreated, PaneID: p.paneID}); err != nil {
 		return err
 	}
 	if w.claim.State == contract.StateCanceling {
@@ -418,7 +439,7 @@ func (w *worker) find(ctx context.Context) error {
 }
 
 // tab finds the agent's tab if the create answer had none yet. A Pane that was
-// closed meanwhile ends the run.
+// closed meanwhile, or whose agent Pane could not start, ends the run.
 func (w *worker) tab(ctx context.Context) (found bool, err error) {
 	p := w.pane
 	if p.panelID != "" {
@@ -434,6 +455,9 @@ func (w *worker) tab(ctx context.Context) (found bool, err error) {
 	if errors.Is(err, errSetupRunning) {
 		return false, w.note(ctx, "setup is still running, so the agent has no tab yet")
 	}
+	if errors.Is(err, errNoAgent) {
+		return false, w.end(ctx, contract.EndExited, err.Error())
+	}
 	if err != nil {
 		return false, err
 	}
@@ -448,8 +472,12 @@ func (w *worker) deliver(ctx context.Context) error {
 		return err
 	}
 	// Someone may have closed the Pane while it waited for its task.
-	if gone, err := w.gone(ctx); gone || err != nil {
+	gone, waiting, err := w.gone(ctx)
+	switch {
+	case gone || err != nil:
 		return err
+	case waiting != "":
+		return w.note(ctx, waiting)
 	}
 	var ready struct {
 		OK      bool `json:"ok"`
@@ -527,10 +555,18 @@ func (w *worker) abort(ctx context.Context, record contract.UpdateRequest, cause
 }
 
 type listedPanel struct {
-	PanelID   string `json:"panelId"`
-	AgentType string `json:"agentType"`
-	Running   *bool  `json:"running"`
-	Paused    any    `json:"paused"`
+	PanelID     string `json:"panelId"`
+	AgentType   string `json:"agentType"`
+	Initialized *bool  `json:"initialized"`
+	Running     *bool  `json:"running"`
+	Paused      any    `json:"paused"`
+}
+
+// stopped reports whether the tab's agent ended by itself. A tab that Pane has
+// not started, as after a restart of Pane, or that it paused can be resumed, so
+// neither has ended.
+func (l listedPanel) stopped() bool {
+	return l.Initialized != nil && *l.Initialized && l.Running != nil && !*l.Running && l.Paused == nil
 }
 
 // present reports whether the machine still has the run's Pane.
@@ -576,11 +612,7 @@ func (w *worker) close(ctx context.Context, reason string) error {
 		return errors.New("no pane is known to close")
 	}
 	if p.panelID == "" {
-		found, err := w.tab(ctx)
-		if err != nil && strings.Contains(err.Error(), "never started the agent") {
-			return w.end(ctx, contract.EndExited, reason)
-		}
-		if !found || err != nil {
+		if found, err := w.tab(ctx); !found || err != nil {
 			return err
 		}
 	}
@@ -600,7 +632,7 @@ func (w *worker) close(ctx context.Context, reason string) error {
 	closeErr := p.call(ctx, "close", &closed, p.remote("panels", "close", "--panel", p.panelID,
 		"--force", "--source", "agent", "--yes", "--json")...)
 	panel, found, err = w.terminal(ctx)
-	if err == nil && (!found || (panel.Running != nil && !*panel.Running)) {
+	if err == nil && (!found || panel.stopped()) {
 		return w.end(ctx, contract.EndExited, reason)
 	}
 	return errors.Join(closeErr, err, w.note(ctx, "the close is not confirmed; trying again"))
@@ -634,21 +666,32 @@ func (w *worker) monitor(ctx context.Context, note string) error {
 			}
 		}
 	}
-	if gone, err := w.gone(ctx); gone || err != nil {
+	gone, waiting, err := w.gone(ctx)
+	if gone || err != nil {
 		return err
 	}
-	return w.note(ctx, note)
+	return w.note(ctx, orElse(note, waiting))
 }
 
-// gone ends the run if its terminal ended by itself.
-func (w *worker) gone(ctx context.Context) (bool, error) {
+// gone ends the run if its terminal ended by itself. waiting is why a tab that
+// still exists has no running agent.
+func (w *worker) gone(ctx context.Context) (gone bool, waiting string, err error) {
 	panel, found, err := w.terminal(ctx)
 	if err != nil {
-		return false, errors.Join(err, w.note(ctx, "the machine does not answer"))
+		return false, "", errors.Join(err, w.note(ctx, "the machine does not answer"))
 	}
-	// A terminal that Pane paused can be resumed, so it has not ended.
-	if !found || (panel.Running != nil && !*panel.Running && panel.Paused == nil) {
-		return true, w.end(ctx, contract.EndExited, "")
+	if !found || panel.stopped() {
+		return true, "", w.end(ctx, contract.EndExited, "")
 	}
-	return false, nil
+	if panel.Initialized != nil && !*panel.Initialized {
+		return false, "Pane has not started the tab, as after a restart of Pane; resume it or close it", nil
+	}
+	return false, "", nil
+}
+
+func orElse(s, other string) string {
+	if s != "" {
+		return s
+	}
+	return other
 }

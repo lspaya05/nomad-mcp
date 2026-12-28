@@ -115,9 +115,6 @@ func (s *Store) ReleaseSpawn(ctx context.Context, runID string, now time.Time) e
 		if err != nil {
 			return err
 		}
-		if _, err := tx.ExecContext(ctx, "UPDATE spawns SET task = '' WHERE run_id = ?", runID); err != nil {
-			return err
-		}
 		_, err = tx.ExecContext(ctx, "UPDATE runs SET state = ?, reason = ?, finished_at = ?, stop_pending = 1 WHERE id = ?",
 			to, "released by the hub's operator", now.UnixMilli(), runID)
 		return err
@@ -220,11 +217,6 @@ func (h *Hub) endReservation(ctx context.Context, r *run, reason string) error {
 		return err
 	}
 	return h.chase(ctx, r)
-}
-
-func (h *Hub) forgetTask(ctx context.Context, runID string) error {
-	_, err := h.store.db.ExecContext(ctx, "UPDATE spawns SET task = '' WHERE run_id = ?", runID)
-	return err
 }
 
 // hold keeps a run whose worker lost its reservation: the node stays out of new
@@ -527,8 +519,18 @@ func (h *Hub) updateSpawn(r *http.Request, who contract.Identity) (any, error) {
 	if sp.Holder != req.Holder {
 		return nil, errClaimRefused
 	}
+	// A holder whose step is accepted acts on it, so a finished run accepts none.
 	if row.State.Terminal() {
+		if req.Step != contract.StepUnclaimed {
+			return nil, errClaimRefused
+		}
 		return h.claimView(row, sp), nil
+	}
+	if req.Step == contract.StepCreating && !h.policy.Spawn.Enabled && row.State == contract.StateRunning && sp.Step.CanAdvance(req.Step) {
+		if err := h.endReservation(ctx, &row, "spawn was turned off on this hub"); err != nil {
+			h.log.Warn("reservation not released yet", "run", row.ID, "err", err)
+		}
+		return nil, errClaimRefused
 	}
 	now := h.clock.Now().UnixMilli()
 	sp.BeatAt = now

@@ -156,7 +156,13 @@ func (h *Hub) step(ctx context.Context, r *run) error {
 	if r.StopPending {
 		if isSpawn(r) {
 			if err := h.unquarantine(ctx, r); err != nil {
-				return err
+				// The job is stopped all the same. stop_pending stays set, so that
+				// the node is tried again.
+				stopErr := h.stopChild(ctx, r.ChildID)
+				if errors.Is(stopErr, ErrChildNotFound) {
+					stopErr = nil
+				}
+				return errors.Join(err, stopErr)
 			}
 		}
 		return h.chase(ctx, r)
@@ -388,11 +394,6 @@ func (h *Hub) move(ctx context.Context, r *run, to contract.State) error {
 	}
 	h.notify()
 	if to.Terminal() {
-		if isSpawn(r) {
-			if err := h.forgetTask(ctx, r.ID); err != nil {
-				return err
-			}
-		}
 		// A slot is free for a pending run.
 		select {
 		case h.wake <- struct{}{}:

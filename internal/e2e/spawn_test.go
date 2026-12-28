@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"errors"
+	"flag"
 	"fmt"
 	"io"
 	"log/slog"
@@ -13,6 +14,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -96,6 +98,7 @@ type cluster struct {
 	tree   string
 
 	mu      sync.Mutex
+	noNodes bool // the hub starts without node control
 	store   *hub.Store
 	hub     *hub.Hub
 	handler http.Handler
@@ -115,6 +118,10 @@ func newCluster(t *testing.T, policy string) *cluster {
 	c := &cluster{t: t, ctx: ctx, dir: t.TempDir(), policy: p, clock: fakes.NewClock(), sched: fakes.NewScheduler(),
 		nodes: &nodes{ineligible: map[string]bool{}}, world: newWorld(), logs: &syncBuffer{}}
 	c.boot()
+	c.world.ended = func(run string) bool {
+		s, err := c.client(leadSession).Status(c.ctx, contract.StatusRequest{RunID: run})
+		return err == nil && s.State.Terminal()
+	}
 	t.Cleanup(func() { c.store.Close() })
 	if c.token, err = c.store.AddClient(ctx, "pi"); err != nil {
 		t.Fatal(err)
@@ -129,7 +136,9 @@ func (c *cluster) boot() {
 		c.t.Fatal(err)
 	}
 	h := hub.New(store, c.policy, c.sched, c.clock, slog.New(slog.NewTextHandler(c.logs, nil)))
-	h.SetNodes(c.nodes)
+	if !c.noNodes {
+		h.SetNodes(c.nodes)
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.store, c.hub, c.handler = store, h, h.Handler()
@@ -179,6 +188,8 @@ type proc struct {
 	calls, dieAt   int
 	after, dead    bool
 	diedDuringCall string
+	// before runs ahead of each call, where the rest of the world moves on.
+	before func(call string)
 }
 
 func (c *cluster) bridge() *proc {
@@ -190,20 +201,28 @@ func (c *cluster) bridge() *proc {
 
 // die runs one call unless the process is dead or dies just before it.
 func (p *proc) die(name string, call func()) error {
+	if p.before != nil {
+		p.before(name)
+	}
+	// Not held during the call: a watcher's heartbeat runs beside a long one.
 	p.mu.Lock()
-	defer p.mu.Unlock()
 	if p.dead {
+		p.mu.Unlock()
 		return errDead
 	}
 	p.calls++
-	if p.calls == p.dieAt {
+	dies := p.calls == p.dieAt
+	if dies {
 		p.dead, p.diedDuringCall = true, name
-		if p.after {
-			call()
-		}
+	}
+	after := p.after
+	p.mu.Unlock()
+	if !dies || after {
+		call()
+	}
+	if dies {
 		return errDead
 	}
-	call()
 	return nil
 }
 
@@ -322,23 +341,23 @@ func (c *cluster) check() {
 	if len(w.violations) != 0 {
 		c.t.Fatalf("touched a terminal it must not: %q", w.violations)
 	}
+	for tab, n := range w.sends {
+		if n > 1 {
+			c.t.Fatalf("%s got the task %d times", tab, n)
+		}
+	}
 	for name, n := range w.creates {
 		if n > 1 {
 			c.t.Fatalf("%d panes were created for %s", n, name)
 		}
 	}
 	for _, p := range w.panes {
-		for id, panel := range p.panels {
-			if len(panel.inputs) > 1 {
-				c.t.Fatalf("%s got the task %d times", id, len(panel.inputs))
-			}
-		}
 		if p.ours && p.panels["shell-"+p.id] == nil {
 			c.t.Fatalf("the shell of %s was closed", p.id)
 		}
 	}
 	other := w.panes["pane-other"].panels["panel-other"]
-	if other == nil || !other.running || len(other.inputs) != 0 {
+	if other == nil || !other.running() || len(other.inputs) != 0 {
 		c.t.Fatal("the unrelated terminal was touched")
 	}
 }
@@ -398,7 +417,7 @@ func TestSpawnRunsAndReleases(t *testing.T) {
 			}
 			if report == "" {
 				// The agent's terminal stops without a report.
-				c.world.set(func() { c.world.agentTabsLocked()[0].running = false })
+				c.world.set(func() { c.world.agentTabsLocked()[0].exited = true })
 			} else {
 				c.world.report(report)
 			}
@@ -519,7 +538,7 @@ func TestCrashAtEveryStep(t *testing.T) {
 					}
 					c.cancel(id)
 					for _, tab := range c.world.agentTabs() {
-						c.world.set(func() { tab.running = false }) // the person closes it
+						c.world.set(func() { tab.exited = true }) // the person closes it
 					}
 				}
 				c.noOrphan(id)
@@ -962,8 +981,9 @@ func TestOperatorRelease(t *testing.T) {
 func TestMismatchSendsNothing(t *testing.T) {
 	t.Parallel()
 	for name, set := range map[string]func(*world){
-		"wrong head":  func(w *world) { w.head = strings.Repeat("cd", 20) },
-		"association": func(w *world) { w.association = "NOT_JOINED" },
+		"wrong head":               func(w *world) { w.head = strings.Repeat("cd", 20) },
+		"association":              func(w *world) { w.association = "NOT_JOINED" },
+		"association during setup": func(w *world) { w.association, w.setup = "NOT_JOINED", true },
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -978,6 +998,7 @@ func TestMismatchSendsNothing(t *testing.T) {
 				t.Fatalf("state = %s", got)
 			}
 			c.world.head, c.world.association, c.world.closeFails = "", "", false
+			c.world.finishSetup()
 			c.clock.Advance(contract.ClaimLease)
 			s := c.drive(c.bridge(), id, ended)
 			if s.State != contract.StateInfraError || !strings.Contains(s.Reason, "before the task was sent") {
@@ -1150,102 +1171,174 @@ func TestSpawnTool(t *testing.T) {
 	}
 }
 
-// Every event in random order, over several seeds: nothing is made or sent
-// twice, other terminals are untouched, and once the faults stop, nothing is
-// left behind.
+var seeds = flag.Uint64("spawn.seeds", 100, "how many orders TestRandomOrder tries")
+
+// Every event in random order, also in front of each single call a bridge makes
+// to Pane or to the hub. Nothing is made or sent twice, no task goes to an ended
+// run, other terminals are untouched, and once the faults stop, no agent is left
+// running without a reservation.
 func TestRandomOrder(t *testing.T) {
 	t.Parallel()
-	for seed := range uint64(60) {
+	for seed := range *seeds {
 		t.Run(fmt.Sprint(seed), func(t *testing.T) {
 			t.Parallel()
-			r := rand.New(rand.NewPCG(seed, 1))
-			c := newCluster(t, spawnPolicy)
-			bridges := []*proc{c.bridge(), c.bridge()}
-			id := c.spawn(bridges[0], "req")
-			var trace []string
-			events := []struct {
-				name   string
-				weight int
-				do     func()
-			}{
-				{"tick", 10, func() { c.tick() }},
-				{"step 0", 10, func() { _, _, _ = bridges[0].Step(c.ctx, id) }},
-				{"step 1", 10, func() { _, _, _ = bridges[1].Step(c.ctx, id) }},
-				{"wait", 6, func() { c.clock.Advance(5 * time.Second) }},
-				{"lapse", 3, func() { c.clock.Advance(contract.ClaimLease) }},
-				{"crash", 3, func() {
-					i := r.IntN(2)
-					bridges[i] = c.bridge()
-					bridges[i].dieAt, bridges[i].after = 1+r.IntN(12), r.IntN(2) == 0
-				}},
-				{"restart hub", 2, c.restart},
-				{"cancel", 1, func() { c.cancel(id) }},
-				{"report", 2, func() { c.world.report("done") }},
-				{"reservation exits", 1, func() {
-					if c.sched.Children() > 0 {
-						c.sched.Exit("child-1", "drained")
-					}
-				}},
-				{"reservation lost", 1, func() {
-					if c.sched.Children() > 0 {
-						c.sched.LoseAllocation("child-1", "lost")
-					}
-				}},
-				{"unreachable", 2, func() { c.world.set(func() { c.world.unreachable = !c.world.unreachable }) }},
-				{"close fails", 1, func() { c.world.set(func() { c.world.closeFails = !c.world.closeFails }) }},
-				{"setup", 1, func() {
-					if c.world.setup {
-						c.world.finishSetup()
-					} else {
-						c.world.set(func() { c.world.setup = true })
-					}
-				}},
+			randomOrder(t, rand.New(rand.NewPCG(seed, 1)))
+		})
+	}
+}
+
+func randomOrder(t *testing.T, r *rand.Rand) {
+	c := newCluster(t, spawnPolicy)
+	var (
+		bridges [2]*proc
+		id      string
+		trace   []string
+		inside  bool // an event is running, so no other starts
+		quiet   bool // the faults have stopped
+	)
+	step := func(i int) { _, _, _ = bridges[i].Step(c.ctx, id) }
+	type event struct {
+		name   string
+		weight int
+		do     func()
+	}
+	// ending stops the run or its reservation. These fall mostly in front of a
+	// single call: between whole steps they would end most runs before a bridge
+	// has begun.
+	var faults, ending []event
+	pick := func(events []event) {
+		total := 0
+		for _, e := range events {
+			total += e.weight
+		}
+		n := r.IntN(total)
+		for _, e := range events {
+			if n -= e.weight; n < 0 {
+				trace = append(trace, e.name)
+				e.do()
+				return
 			}
-			total := 0
-			for _, e := range events {
-				total += e.weight
+		}
+	}
+	start := func(i int) {
+		p := c.bridge()
+		p.before = func(call string) {
+			if id == "" || quiet || inside || r.IntN(8) != 0 {
+				return
 			}
-			for range 150 {
-				n := r.IntN(total)
-				for _, e := range events {
-					if n -= e.weight; n < 0 {
-						trace = append(trace, e.name)
-						e.do()
-						break
-					}
-				}
-				c.check()
+			inside = true
+			defer func() { inside = false }()
+			trace = append(trace, "before "+call[:min(len(call), 40)]+":")
+			events := slices.Concat(faults, ending)
+			// Another bridge runs, or this one stalls for longer than the time a
+			// create is given. Just before the create itself that last one is
+			// the window that stays open; see the README.
+			events = append(events, event{"other bridge", 4, func() { step(1 - i) }})
+			if !strings.Contains(call, "panes create") {
+				events = append(events, event{"long stall", 1, func() {
+					c.clock.Advance(contract.ClaimLease)
+					step(1 - i)
+					c.clock.Advance(11 * time.Minute)
+					step(1 - i)
+				}})
 			}
-			// The faults stop, the run is canceled and one bridge finishes.
-			c.world.set(func() { c.world.unreachable, c.world.closeFails = false, false })
-			c.world.finishSetup()
-			c.cancel(id)
-			c.clock.Advance(10 * time.Minute)
-			p := c.bridge()
-			for range 50 {
+			pick(events)
+		}
+		bridges[i] = p
+	}
+	toggle := func(v *bool) func() { return func() { c.world.set(func() { *v = !*v }) } }
+	child := func(f func(string, string), reason string) func() {
+		return func() {
+			if c.sched.Children() > 0 {
+				f("child-1", reason)
 				c.tick()
-				_, _, _ = p.Step(c.ctx, id)
-				c.check()
-				c.clock.Advance(time.Minute)
 			}
-			s := c.status(id)
-			if !s.State.Terminal() {
-				t.Fatalf("stuck at %s %q %q\n%v", s.State, s.Spawn.Step, s.Reason, trace)
-			}
-			// A worker that reported done keeps its terminal.
-			if s.State == contract.StatePassed {
-				c.world.set(func() {
-					for _, tab := range c.world.agentTabsLocked() {
-						tab.running = false
-					}
-				})
-			}
-			c.noOrphan(id)
+		}
+	}
+	faults = []event{
+		{"tick", 6, c.tick},
+		{"wait", 3, func() { c.clock.Advance(5 * time.Second) }},
+		{"lapse", 4, func() {
+			c.clock.Advance(contract.ClaimLease)
 			c.tick()
-			if c.nodes.out("node-1") {
-				t.Fatalf("the node stayed excluded: %v", trace)
+		}},
+		{"expiry", 1, func() {
+			c.clock.Advance(contract.ClaimWindow)
+			c.tick()
+		}},
+		{"restart hub", 2, c.restart},
+		{"report", 1, func() { c.world.report("done") }},
+		{"unreachable", 1, toggle(&c.world.unreachable)},
+		{"close fails", 1, toggle(&c.world.closeFails)},
+		{"setup", 1, toggle(&c.world.setup)},
+		{"finish setup", 2, c.world.finishSetup},
+		{"late create", 1, toggle(&c.world.late)},
+		{"lost create answer", 1, toggle(&c.world.noJoin)},
+		{"app restart", 1, func() { c.world.restartApp(false) }},
+		{"resume", 2, func() { c.world.restartApp(true) }},
+	}
+	ending = []event{
+		{"cancel", 4, func() {
+			c.cancel(id)
+			c.tick()
+		}},
+		{"drain", 2, child(c.sched.Exit, "drained")},
+		{"loss", 2, child(c.sched.LoseAllocation, "lost")},
+	}
+	start(0)
+	start(1)
+	id = c.spawn(bridges[0], "req")
+	events := append([]event{
+		{"step 0", 16, func() { step(0) }},
+		{"end it", 1, func() { pick(ending) }},
+		{"step 1", 8, func() { step(1) }},
+		{"crash", 3, func() {
+			i := r.IntN(2)
+			start(i)
+			bridges[i].dieAt, bridges[i].after = 1+r.IntN(12), r.IntN(2) == 0
+		}},
+	}, faults...)
+	for range 100 {
+		pick(events)
+		c.check()
+	}
+
+	// The faults stop, the run is canceled and one bridge finishes.
+	quiet = true
+	c.world.set(func() {
+		c.world.unreachable, c.world.closeFails, c.world.noJoin, c.world.onCreate = false, false, false, nil
+	})
+	c.world.finishSetup()
+	c.world.restartApp(true)
+	c.cancel(id)
+	c.clock.Advance(10 * time.Minute)
+	p := c.bridge()
+	for range 40 {
+		c.tick()
+		_, _, _ = p.Step(c.ctx, id)
+		c.check()
+		c.clock.Advance(time.Minute)
+		c.world.finishSetup()
+	}
+	s := c.status(id)
+	if !s.State.Terminal() {
+		t.Fatalf("stuck at %s %q %q\n%v", s.State, s.Spawn.Step, s.Reason, trace)
+	}
+	// A worker that reported keeps its terminal.
+	if s.State == contract.StatePassed {
+		c.world.set(func() {
+			for _, tab := range c.world.agentTabsLocked() {
+				tab.exited = true
 			}
 		})
+	}
+	if t.Failed() || len(c.world.agentTabs()) != 0 {
+		t.Log(trace)
+	}
+	c.noOrphan(id)
+	c.tick()
+	if c.nodes.out("node-1") {
+		t.Fatalf("the node stayed excluded: %v", trace)
 	}
 }
 

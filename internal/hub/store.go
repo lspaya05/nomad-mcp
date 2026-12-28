@@ -78,7 +78,13 @@ var migrations = []string{
 		lost           INTEGER NOT NULL DEFAULT 0,
 		quarantine     INTEGER NOT NULL DEFAULT 0,
 		abort_reason   TEXT NOT NULL DEFAULT ''
-	);`,
+	);
+	-- A run that ends loses its task in the same write, however it ends.
+	CREATE TRIGGER forget_spawn_task AFTER UPDATE OF state ON runs
+	WHEN NEW.state IN ('passed', 'failed', 'infra_error', 'canceled')
+	BEGIN
+		UPDATE spawns SET task = '' WHERE run_id = NEW.id;
+	END;`,
 }
 
 // errStale means the run left the expected state before the write.

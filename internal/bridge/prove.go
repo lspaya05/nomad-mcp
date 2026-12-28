@@ -241,7 +241,10 @@ func (p *prover) base(ctx context.Context) (string, error) {
 	return "", fmt.Errorf("%s has no saved repository %q", p.Machine, p.Repo)
 }
 
-var errSetupRunning = errors.New("setup is still running, so the agent has no tab yet; run again once it does")
+var (
+	errSetupRunning = errors.New("setup is still running, so the agent has no tab yet; run again once it does")
+	errNoAgent      = errors.New("Pane never started the agent")
+)
 
 func (i createItem) pending() bool {
 	return i.OK && i.PaneID != "" && i.PanelID == "" && i.AgentTab == "pending"
@@ -395,7 +398,7 @@ func (p *prover) agentPanel(ctx context.Context) (string, error) {
 		return "", err
 	}
 	if out.AgentTab == "failed" {
-		return "", fmt.Errorf("Pane never started the agent: %s", out.AgentTabReason)
+		return "", fmt.Errorf("%w: %s", errNoAgent, out.AgentTabReason)
 	}
 	for _, panel := range out.Panels {
 		if panel.AgentType == p.Agent && panel.PanelID != "" {

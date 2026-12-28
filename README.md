@@ -297,13 +297,19 @@ Only a lead Session has the tool: `spawn(request_id, agent, repo, revision, task
 | What happens | Effect |
 |---|---|
 | The agent runs `runpane report --state done` or `failed` | The run ends `passed` or `failed` and the capacity is released. The Pane stays open. |
-| Its terminal stops, or the tab or Pane is closed | `infra_error`, capacity released. |
-| The agent quits to a shell without a report, or never reports | The capacity stays held until you `cancel` or close the tab. |
+| The agent quits to its shell without a report, or the tab or Pane is closed | `infra_error`, capacity released. |
+| The agent never reports and keeps running | The capacity stays held until you `cancel` or close the tab. |
+| Pane on the worker restarts | The capacity stays held: the tab has not ended and can be resumed. Resume it, or `cancel`. A Pane restart during worktree setup leaves no tab to close; use `spawn release`. |
 | No bridge claims the reservation within 60 s | `infra_error`. There is no second reservation. |
 | The Pane fails a check (wrong commit, not in this Session) | Its tab is closed without the task; `infra_error`. |
 | The bridge dies | The run is frozen. A bridge of the same lead Session and credential takes over after 30 s. Nothing is created or sent twice. |
+| The create answer is lost, or worktree setup outlasts Pane's create timeout | The Pane never joins the Session, so it gets no task: its tab is closed and the run ends `infra_error`. A new `request_id` starts over. |
 | Whether the task arrived is unknown | It is never sent again. `status` says so; check the Pane. |
 | The reservation is lost under a live worker | The node takes no new work until that worker is gone. Nothing replaces it. |
+
+**"Released" means the tab is gone, not that every process is.** Pane reaps a closed tab's processes after `panels close` has answered, and no `runpane` command shows when it has.
+
+**One window stays open.** A bridge checks its claim just before it asks Pane to create the Pane. If the machine then sleeps or hangs for over ten minutes before the request reaches Pane, another bridge ends the run first and the Pane appears afterwards, without a task or a reservation. Archive it.
 
 **Only the lead's bridge watches.** While no lead Session tab is running, a finished worker keeps its capacity.
 
@@ -338,7 +344,9 @@ rm ~/nomad-ca/node.token
 
 6. Add `-nomad-node-token-file /etc/pane-cluster-hub/nomad-node.token` to the service's `ExecStart`, then `sudo systemctl daemon-reload && sudo systemctl restart pane-cluster-hub` **(root)**. Restart the lead's agent so that its bridge offers the tool.
 
-To turn it off, set `enabled` to `false` and restart the hub. No new worker starts: a run still waiting for one ends or stays `pending` until you cancel it. Runs that already have a claim carry on and finish.
+To turn it off, set `enabled` to `false` and restart the hub. No Pane is created after that: a run still waiting for one ends, or stays `pending` until you cancel it. Runs that already have a Pane carry on and finish.
+
+The hub gives a node back once the run that lost its reservation there ends. It cannot tell your own `nomad node eligibility -disable` from its own, so it would undo yours: **use `nomad node drain` to keep a node out**, which it respects. While the run is unfinished it also excludes the node again if you re-enable it; ending the run (`cancel`, or `spawn release`) is what lifts that.
 
 ### A worker that cannot be reached
 

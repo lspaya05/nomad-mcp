@@ -131,10 +131,21 @@ Only after both phase 1 proofs passed, and after [turning spawn on](../README.md
 - [ ] The agent reports done: `status` shows `passed` and the reservation job is dead. The same for `failed`.
 - [ ] `cancel` on a busy agent: `panels close --force` closes that tab only, its processes are gone (`pgrep -af` for the agent on the worker), the worktree stays, and only then does the reservation end.
 - [ ] Close a worker's tab by hand: the run ends `infra_error` and the reservation ends.
-- [ ] **Exit test.** Kill the lead's bridge right after `spawn` answers, while the worktree is being set up. Restart the agent: the same Pane gets the task once and no second Pane appears.
+- [ ] **Exit test.** Kill the lead's bridge right after `spawn` answers, while the worktree is being set up. Restart the agent: no second Pane appears. Either the same Pane gets the task once, or (it never joined the Session) its tab is closed without a task and the run ends `infra_error`. Note which, and whether killing the bridge also ended its `runpane` call.
 - [ ] `nomad node drain -enable -yes NODE` under a live worker: `status` says `reservation lost`, the worker keeps running, no second job starts. `cancel` releases it and the node stays drained. Undo: `nomad node drain -disable NODE`.
 - [ ] `nomad job stop` the reservation's child under a live worker: the node turns ineligible (`nomad node status`) and turns eligible again once the worker ends. This also shows the node token is enough.
 - [ ] `tailscale down` on the worker during a run: nothing is created or closed. After `up`, the run carries on. Do the same, then `cancel`, then `spawn release` to see the operator's way out.
+
+Only Pane's source (v2.4.294) says the following, and `spawn` relies on each:
+
+- [ ] A Pane on another machine joins the Session only when `panes create` returns with its `paneId`. With a repository whose setup takes over two minutes, the answer has no `paneId`, `panes list` shows it under `lateCreations` as `pending`, the Pane never appears in `sessions overview`, and `spawn` closes its tab without a task.
+- [ ] A setup that is slow but within the timeout answers with `paneId`, `agentTab: pending` and an association, and the task arrives once the tab exists.
+- [ ] `sessions overview` lists a member on an unreachable machine as `unreachable`, and each tab's `report` under `panels`.
+- [ ] After restarting Pane on the worker, `panels list` shows the agent's tab with `initialized: false`; the run stays. Resuming it shows `initialized: true`.
+- [ ] After the agent quits to its shell without a report, `panels list` shows `initialized: true, running: false` and the run ends.
+- [ ] A tab paused by Pane has a `paused` mark and the run stays.
+- [ ] A Pane whose agent cannot start says `agentTab: failed` in `panels list`, and the run ends.
+- [ ] After `panels close --force` answers, check how long the agent's processes live on (`pgrep -af`).
 
 ## Removing everything
 

@@ -1,4 +1,4 @@
-# Live test, phases 1 and 2
+# Live test, phases 1 to 3
 
 Nothing below has been run. Do the [setup](../README.md#setup) first, then work down. Record what you saw beside each box; if a step differs from "Expect", stop and keep the output. Sanitize before committing any of it: no machine names, tailnet names, addresses, tokens or real Pane output.
 
@@ -67,7 +67,7 @@ pane-cluster prove --machine MACHINE --repo REPO --agent codex  --revision SHA -
 
 Undo, for each: `runpane workspace MACHINE panes archive --pane PANE_ID --yes`, then delete the record file in `~/.config/pane-cluster/prove/` and the `--out` folder.
 
-If Session context is missing, phase 1 fails: stop. `spawn` is not built until it passes.
+If Session context is missing, phase 1 fails: stop. `spawn` stays off until both pass.
 
 `runpane reply` is not part of this proof (Pane gives no message ID across machines).
 
@@ -120,6 +120,22 @@ Use a small Go module in a Pane worktree on a machine set up with steps 9 and 10
 
 - [ ] Build and run `bridgebench` as in the README's [Benchmark](../README.md#benchmark), on the Pi, the worker and Windows (not tried there by hand). Expect a table with rows for 1 and 10 bridges in under a minute. Record it. Undo: delete `bin/bench`.
 
+## Phase 3: spawn
+
+Only after both phase 1 proofs passed, and after [turning spawn on](../README.md#turning-it-on). Run from a lead Session on the Pi. Use a throwaway task and branch. Undo for the whole phase: `cancel` any run, archive the worker's proof Panes, set `enabled` to `false` and restart the hub, and `nomad job stop -namespace=pane-cluster -purge reserve-small` (and `reserve-large`).
+
+- [ ] The lead's `/mcp` lists `spawn`; a worker Pane's does not. With `enabled` false, neither does.
+- [ ] `spawn` for `codex`, then for `claude`: `status` reaches `step: sent` with `host`, `pane` and `tab`, one Pane appears in **All machines** and in the Session's overview at the right commit, and the agent has the task once. A task of several lines with quotes and `%` arrives unchanged, from a lead on Linux and, if you have one, on Windows.
+- [ ] A commit only on a pushed branch that the worker's clone does not have yet starts there too.
+- [ ] `nomad alloc status` of the reservation shows the profile's memory, and no network.
+- [ ] The agent reports done: `status` shows `passed` and the reservation job is dead. The same for `failed`.
+- [ ] `cancel` on a busy agent: `panels close --force` closes that tab only, its processes are gone (`pgrep -af` for the agent on the worker), the worktree stays, and only then does the reservation end.
+- [ ] Close a worker's tab by hand: the run ends `infra_error` and the reservation ends.
+- [ ] **Exit test.** Kill the lead's bridge right after `spawn` answers, while the worktree is being set up. Restart the agent: the same Pane gets the task once and no second Pane appears.
+- [ ] `nomad node drain -enable -yes NODE` under a live worker: `status` says `reservation lost`, the worker keeps running, no second job starts. `cancel` releases it and the node stays drained. Undo: `nomad node drain -disable NODE`.
+- [ ] `nomad job stop` the reservation's child under a live worker: the node turns ineligible (`nomad node status`) and turns eligible again once the worker ends. This also shows the node token is enough.
+- [ ] `tailscale down` on the worker during a run: nothing is created or closed. After `up`, the run carries on. Do the same, then `cancel`, then `spawn release` to see the operator's way out.
+
 ## Removing everything
 
 **Deleting `~/nomad-ca` and the hub's data directory cannot be undone.**
@@ -137,7 +153,7 @@ sudo rm /etc/systemd/system/pane-cluster-hub.service /etc/systemd/system/nomad.s
 sudo systemctl daemon-reload
 sudo rm -rf /etc/pane-cluster-hub /var/lib/pane-cluster-hub /etc/nomad.d /opt/nomad
 sudo rm /usr/local/bin/pane-cluster-hub /usr/local/bin/pane-cluster /usr/local/bin/nomad
-sudo userdel pane-cluster
+sudo userdel pane-cluster            # also covers the spawn node token, removed with /etc/pane-cluster-hub
 rm -rf ~/nomad-ca ~/nomad-mcp
 ```
 

@@ -8,7 +8,7 @@ Run tests from a [Pane](https://github.com/greenfield-inc/Pane) worktree on your
 
 | Piece | Where | What it does |
 |---|---|---|
-| `pane-cluster bridge` | beside each agent | MCP tools `run`, `status`, `result`, `cancel`; archives the worktree |
+| `pane-cluster bridge` | beside each agent | MCP tools `run`, `status`, `result`, `cancel`, and [`spawn`](#spawn) when it is on; archives the worktree |
 | `pane-cluster-hub` | the Pi | records runs, dispatches Nomad jobs, keeps snapshots and results |
 | Nomad server | the Pi | schedules |
 | Nomad client, Docker | the Linux worker | runs the runner image |
@@ -287,6 +287,74 @@ claude mcp add --scope user pane-cluster '--' "$dir\pane-cluster.exe" bridge --h
 Codex passes only the variables it is told to. Add [deploy/codex-config.toml](deploy/codex-config.toml) to `~/.codex/config.toml` and set the name and both paths. Keep the paths in single quotes: in double quotes a Windows path is invalid TOML, and Codex then loads none of the file. Its `env_vars` list is `PANE_ORCHESTRATION_SESSION_ID`, `PANE_SESSION_ID`, `PANE_PANEL_ID`, `PANE_SESSION_DIR`, `PANE_WORKSPACE_PATH` and `PANE_RUNPANE_BIN`.
 
 The bridge runs only inside Pane: a run belongs to the client credential plus the lead Session, or the Pane of a worker.
+
+## Spawn
+
+`spawn` starts one Pane with a new agent on a Pane worker, for independent work, while Nomad holds the profile's memory for it. **It is off by default, and nothing about it has run on real machines.** It builds on phases 1 and 2, which have not run on real machines either. Turn it on only after `pane-cluster prove` has passed for both `claude` and `codex` ([docs/live-test.md](docs/live-test.md)).
+
+Only a lead Session has the tool: `spawn(request_id, agent, repo, revision, task, profile)`. `status` gives the host, Pane and tab, `cancel` closes that tab and keeps the worktree, and there is no `result` to read: the work is in the Pane.
+
+| What happens | Effect |
+|---|---|
+| The agent runs `runpane report --state done` or `failed` | The run ends `passed` or `failed` and the capacity is released. The Pane stays open. |
+| Its terminal stops, or the tab or Pane is closed | `infra_error`, capacity released. |
+| The agent quits to a shell without a report, or never reports | The capacity stays held until you `cancel` or close the tab. |
+| No bridge claims the reservation within 60 s | `infra_error`. There is no second reservation. |
+| The Pane fails a check (wrong commit, not in this Session) | Its tab is closed without the task; `infra_error`. |
+| The bridge dies | The run is frozen. A bridge of the same lead Session and credential takes over after 30 s. Nothing is created or sent twice. |
+| Whether the task arrived is unknown | It is never sent again. `status` says so; check the Pane. |
+| The reservation is lost under a live worker | The node takes no new work until that worker is gone. Nothing replaces it. |
+
+**Only the lead's bridge watches.** While no lead Session tab is running, a finished worker keeps its capacity.
+
+The task text is stored on the hub (its database is readable only by the hub's user) until it is sent or the run ends, and is never sent to Nomad or logged. It reaches the agent's terminal, so it is in that Pane's scrollback.
+
+### Turning it on
+
+1. Push the commit you want the worker to start from, unless the worker's clone already has it.
+2. On the worker, add `meta { pane_worker = "true" }` to the `client` block of `/etc/nomad.d/nomad.hcl` (see [deploy/nomad-client.hcl](deploy/nomad-client.hcl)) and restart Nomad **(root)**.
+3. Register the reservation jobs, in the shell of setup step 7:
+
+```sh
+nomad job run -var profile=small -var image="$IMAGE" jobs/reserve.nomad.hcl
+nomad job run -var profile=large -var image="$IMAGE" jobs/reserve.nomad.hcl
+```
+
+4. Create the node token. **It can drain and purge every node**: Nomad has no smaller permission for making one node ineligible, which the hub does when a worker loses its reservation.
+
+```sh
+nomad acl policy apply pane-cluster-hub-node jobs/pane-cluster-node.policy.hcl
+(umask 077 && nomad acl token create -name=pane-cluster-hub-node -policy=pane-cluster-hub-node -type=client \
+  | awk '/^Secret ID/ {print $4}' > ~/nomad-ca/node.token)
+sudo install -o pane-cluster -m 600 ~/nomad-ca/node.token /etc/pane-cluster-hub/nomad-node.token   # (root)
+rm ~/nomad-ca/node.token
+```
+
+5. In `/var/lib/pane-cluster-hub/policy.json`, map each Pane worker's node ID (`nomad node status -verbose`) to its name in `runpane workspace list` (no spaces):
+
+```json
+"spawn": {"enabled": true, "nodes": {"NODE_ID": "MACHINE"}, "max_per_client": 1}
+```
+
+6. Add `-nomad-node-token-file /etc/pane-cluster-hub/nomad-node.token` to the service's `ExecStart`, then `sudo systemctl daemon-reload && sudo systemctl restart pane-cluster-hub` **(root)**. Restart the lead's agent so that its bridge offers the tool.
+
+To turn it off, set `enabled` to `false` and restart the hub. No new worker starts: a run still waiting for one ends or stays `pending` until you cancel it. Runs that already have a claim carry on and finish.
+
+### A worker that cannot be reached
+
+`cancel` stays `canceling` until the terminal's exit is verified. If the machine will not come back, or a client was revoked, check that no worker runs and release the run on the Pi **(root)**:
+
+```sh
+sudo -u pane-cluster pane-cluster-hub spawn release -data /var/lib/pane-cluster-hub RUN_ID
+```
+
+### Host headroom
+
+A reservation only counts memory in Nomad's books. **Nothing limits what Pane, the agent and its builds really use**; a worker can use more than its profile and starve the test runs beside it, or the desktop. Keep `client.reserved` at least as large as Pane and the desktop need without a worker, and pick the profile for what the worker itself needs. `max_per_client` bounds workers per lead credential, not per machine.
+
+### Windows
+
+Workers are Linux only, with the Docker driver. Nomad's memory accounting does not depend on the driver, so a Windows worker needs a driver that can keep an idle process on a Windows client (`raw_exec`, which runs it unisolated as the Nomad user and must be enabled, or Docker with Windows containers, which Windows Home lacks), a Windows variant of the reservation job, and a way for the hub to choose it. None of that is built or tried.
 
 ## Limits
 

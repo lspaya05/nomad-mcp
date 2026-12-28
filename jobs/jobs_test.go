@@ -86,3 +86,40 @@ func TestPolicyGrantsOnlyWhatTheHubNeeds(t *testing.T) {
 		t.Errorf("policy is %s", got)
 	}
 }
+
+func TestReservation(t *testing.T) {
+	t.Parallel()
+	job := squeeze(t, "reserve.nomad.hcl")
+	for name, want := range map[string]string{
+		"job id matches what the hub dispatches": `id = "reserve-${var.profile}"`,
+		"namespace":                              `namespace = "pane-cluster"`,
+		"metadata the hub sends":                 `meta_required = ["run_id"] meta_optional = ["digest", "hub_url"]`,
+		"the go job's memory":                    `memory = var.profile == "large" ? 16384 : 4096`,
+		"does nothing":                           `entrypoint = ["sleep"]`,
+		"only Pane workers":                      `constraint { attribute = "${meta.pane_worker}" value = "true" }`,
+		"no network":                             `network_mode = "none"`,
+		"no restart":                             `restart { attempts = 0 mode = "fail" }`,
+		"no reschedule":                          `reschedule { attempts = 0 unlimited = false }`,
+		"no replacement":                         `disconnect { replace = false lost_after = "720h" }`,
+		"unprivileged":                           `privileged = false cap_drop = ["all"] security_opt = ["no-new-privileges"]`,
+		"image by digest":                        `regex_replace(var.image, "@sha256:[0-9a-f]{64}$", "") != var.image`,
+	} {
+		if !strings.Contains(job, want) {
+			t.Errorf("%s: missing %s", name, want)
+		}
+	}
+	for _, banned := range []string{"max_run_duration", "privileged = true", "volumes", "mount", "cap_add", "raw_exec", "identity"} {
+		if strings.Contains(job, banned) {
+			t.Errorf("the job must not use %s", banned)
+		}
+	}
+}
+
+// Node write is its own policy, so a hub without spawn never holds it.
+func TestNodePolicyIsSeparate(t *testing.T) {
+	t.Parallel()
+	got := squeeze(t, "pane-cluster-node.policy.hcl")
+	if got != `node { policy = "write" }` {
+		t.Errorf("policy is %s", got)
+	}
+}

@@ -31,6 +31,7 @@ const usage = `usage:
             -nomad-cert FILE -nomad-key FILE [-nomad-namespace NAME]
   hub client add [-data DIR] NAME
   hub client revoke [-data DIR] NAME
+  hub spawn release [-data DIR] RUN_ID
   hub version
 `
 
@@ -53,6 +54,8 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer, scheduler
 		err = serve(ctx, args[1:], stderr, scheduler)
 	case len(args) >= 2 && args[0] == "client" && (args[1] == "add" || args[1] == "revoke"):
 		err = client(ctx, args[1], args[2:], stdout, stderr)
+	case len(args) >= 2 && args[0] == "spawn" && args[1] == "release":
+		err = release(ctx, args[2:], stderr)
 	case len(args) == 1 && args[0] == "version":
 		return version.Main("hub", args, stdout, stderr)
 	default:
@@ -118,6 +121,7 @@ func serve(ctx context.Context, args []string, stderr io.Writer, scheduler sched
 	listen := f.String("listen", defaultListen, "address to listen on")
 	var nomadSettings settings
 	nomadSettings.register(f)
+	nodeToken := f.String("nomad-node-token-file", "", "file holding a Nomad token with node write access, needed for spawn")
 	dir, err := flags(f, args, stderr)
 	if err != nil {
 		return err
@@ -140,6 +144,10 @@ func serve(ctx context.Context, args []string, stderr io.Writer, scheduler sched
 	if err != nil {
 		return err
 	}
+	nodes, err := newNodes(nomadSettings, *nodeToken, policy)
+	if err != nil {
+		return err
+	}
 	store, err := hub.OpenStore(ctx, dir)
 	if err != nil {
 		return err
@@ -157,6 +165,9 @@ func serve(ctx context.Context, args []string, stderr io.Writer, scheduler sched
 
 	log := slog.New(slog.NewTextHandler(stderr, nil))
 	h := hub.New(store, policy, sched, clock.System{}, log)
+	if nodes != nil {
+		h.SetNodes(nodes)
+	}
 	ctx, cancel := context.WithCancel(ctx)
 	driven := make(chan struct{})
 	go func() {

@@ -103,7 +103,7 @@ func observe(job *api.Job, evals []*api.Evaluation, allocs []*api.AllocationList
 		}
 		return cmp.Compare(a.CreateIndex, b.CreateIndex)
 	})
-	o := hub.Observation{AllocationID: a.ID}
+	o := hub.Observation{AllocationID: a.ID, NodeID: a.NodeID}
 	switch status(a) {
 	case api.AllocClientStatusRunning:
 		o.State = hub.ChildRunning

@@ -24,9 +24,12 @@ type Server struct {
 	Hub       HubClient
 	Snapshots Snapshotter
 	Log       *slog.Logger // diagnostics; never stdout, which carries MCP
+	// Spawn is set for a lead Session. Call its Start first.
+	Spawn *Spawner
 }
 
-// MCP returns the server with exactly the run, status, result and cancel tools.
+// MCP returns the server with the run, status, result and cancel tools, and
+// spawn while the hub has it turned on.
 // Calls in flight are canceled when ctx ends. The SDK does not do that: it keeps
 // a shutdown waiting for them, which for an upload can take minutes.
 func (s *Server) MCP(ctx context.Context) *mcp.Server {
@@ -38,6 +41,9 @@ func (s *Server) MCP(ctx context.Context) *mcp.Server {
 	addTool(ctx, s, m, contract.ToolStatus, "Get a run's state, optionally waiting for it to change.", s.status)
 	addTool(ctx, s, m, contract.ToolResult, "Get a finished run's outcome and output.", s.result)
 	addTool(ctx, s, m, contract.ToolCancel, "Stop a run.", s.cancel)
+	if s.Spawn != nil && s.Spawn.offered {
+		addTool(ctx, s, m, contract.ToolSpawn, "Start one Pane with a new agent on a cluster worker for independent work.", s.spawn)
+	}
 	m.AddReceivingMiddleware(boundErrors)
 	return m
 }
@@ -141,5 +147,17 @@ func (s *Server) cancel(ctx context.Context, r contract.CancelRequest) (string, 
 	if err != nil {
 		return "", err
 	}
+	// A spawn run whose watcher is gone needs one to close its terminal.
+	if s.Spawn != nil && !resp.State.Terminal() {
+		s.Spawn.Watch(r.RunID)
+	}
 	return contract.RenderCancel(resp), nil
+}
+
+func (s *Server) spawn(ctx context.Context, r contract.SpawnRequest) (string, error) {
+	resp, err := s.Spawn.Spawn(ctx, r)
+	if err != nil {
+		return "", err
+	}
+	return contract.RenderRun(resp), nil
 }

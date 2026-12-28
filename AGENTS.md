@@ -23,12 +23,12 @@ This repository is public. Never commit personal emails, machine names, tailnet 
 | `internal/version` | Build version and the `version` command |
 | `internal/archtest` | Tests for the dependency rules below |
 | `internal/e2e` | The whole flow in one process, with a fake Nomad and a fake `go` |
-| `jobs/` | Go job template and the hub's Nomad ACL policy |
+| `jobs/` | Go job template, spawn's reservation job and the hub's Nomad ACL policies |
 | `images/go-runner` | Runner image |
 | `deploy/` | Example configs for the Pi, the worker and Codex |
 | `docs/live-test.md` | What is still to be proved on real machines |
 
-`spawn` is not built until the phase 1 proof (`pane-cluster prove`) passes.
+`spawn` is off unless the hub's policy turns it on, which waits for the phase 1 proof (`pane-cluster prove`). Its code is in `spawn.go` files.
 
 ## Dependency rules
 
@@ -48,12 +48,21 @@ This repository is public. Never commit personal emails, machine names, tailnet 
 - After a dispatch error other than `ErrDispatchRejected`, call `FindChild` before anything else.
 - Send reply text from the `Render*` functions as the only content item, with no structured copy.
 
+## Spawn rules
+
+- Steps only move forward, and the bridge records one on the hub before it acts on it. Nothing is ever created or sent a second time, whichever bridge holds the run.
+- From `creating` on, only the claim's holder, after it verified the terminal, or the operator ends a run. The hub never releases such a reservation by itself.
+- No replacement reservation, ever.
+- Close only the tab the run recorded. Never archive the Pane or remove its worktree.
+- The task stays out of Nomad, logs, arguments and error text.
+- `prove` and `spawn` share the create and verify code in `internal/bridge/prove.go`.
+
 ## Scheduling rules
 
 - A run is bound to the first allocation seen for it. Any other is refused, also a replacement of the same child, so tests run once.
 - A forgotten child confirms an exit only if it was stopped and never had an allocation.
 - Nomad's `job_gc_threshold` must stay at 4h or more: the hub redispatches an uncertain run only within 30 minutes.
-- Job IDs are `<template>-<profile>`. The template is `go`.
+- Job IDs are `<template>-<profile>`. Test runs use the template `go`; `reserve` marks a spawn run.
 - Secrets reach a program in files, never in arguments or job metadata.
 
 ## Commands

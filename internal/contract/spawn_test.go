@@ -111,6 +111,9 @@ func TestUpdateRequestValidate(t *testing.T) {
 		ok     bool
 	}{
 		"note":           {func(r *UpdateRequest) { r.Note = "waiting" }, true},
+		"abort":          {func(r *UpdateRequest) { r.Abort, r.Note, r.Step = true, "wrong HEAD", StepCreated }, true},
+		"silent abort":   {func(r *UpdateRequest) { r.Abort = true }, false},
+		"abort and send": {func(r *UpdateRequest) { r.Abort, r.Note, r.Step = true, "why", StepSending }, false},
 		"step":           {func(r *UpdateRequest) { r.Step = StepSending }, true},
 		"claimed step":   {func(r *UpdateRequest) { r.Step = StepClaimed }, false},
 		"unknown step":   {func(r *UpdateRequest) { r.Step = "done" }, false},

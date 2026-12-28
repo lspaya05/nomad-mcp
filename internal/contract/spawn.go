@@ -197,6 +197,9 @@ type UpdateRequest struct {
 	PaneID  string `json:"pane_id,omitempty"`
 	PanelID string `json:"panel_id,omitempty"`
 	End     End    `json:"end,omitempty"`
+	// Abort says that the Pane must not get the task and Note says why. The run
+	// is canceling until the terminal's exit is verified, then infra_error.
+	Abort bool `json:"abort,omitempty"`
 	// Note is shown as the run's reason. It must not contain the task.
 	Note string `json:"note,omitempty"`
 }
@@ -216,6 +219,9 @@ func (r UpdateRequest) Validate() error {
 	}
 	if r.End != "" && r.End != EndDone && r.End != EndFailed && r.End != EndExited {
 		return invalid("end is unknown")
+	}
+	if r.Abort && (r.End != "" || r.Note == "" || (r.Step != StepUnclaimed && r.Step != StepCreated)) {
+		return invalid("an abort needs a note and takes only the created step")
 	}
 	if r.Step != StepUnclaimed && r.End != "" {
 		return invalid("an update takes a step or ends the run, not both")

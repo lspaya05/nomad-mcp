@@ -112,7 +112,11 @@ func (h *Hub) advance(ctx context.Context, runID string) error {
 func (h *Hub) step(ctx context.Context, r *run) error {
 	switch r.State {
 	case contract.StatePending:
-		claimed, err := h.store.claim(ctx, r, h.clock.Now(), h.policy.MaxConcurrentPerClient)
+		limit := h.policy.MaxConcurrentPerClient
+		if isSpawn(r) {
+			limit = h.policy.Spawn.MaxPerClient // 0 while spawn is off, so it waits
+		}
+		claimed, err := h.store.claim(ctx, r, h.clock.Now(), limit)
 		if err != nil || !claimed {
 			return err
 		}
@@ -150,6 +154,11 @@ func (h *Hub) step(ctx context.Context, r *run) error {
 		return h.stop(ctx, r)
 	}
 	if r.StopPending {
+		if isSpawn(r) {
+			if err := h.unquarantine(ctx, r); err != nil {
+				return err
+			}
+		}
 		return h.chase(ctx, r)
 	}
 	return nil
@@ -189,6 +198,9 @@ func (h *Hub) record(ctx context.Context, r *run, child string) error {
 
 // observe brings a dispatching, queued or running run up to date with its child.
 func (h *Hub) observe(ctx context.Context, r *run) error {
+	if isSpawn(r) {
+		return h.observeReservation(ctx, r)
+	}
 	o, err := h.look(ctx, r.ChildID)
 	if errors.Is(err, ErrChildNotFound) {
 		return h.finish(ctx, r, false, "the scheduler no longer knows the child job")
@@ -230,6 +242,17 @@ func (h *Hub) observe(ctx context.Context, r *run) error {
 func (h *Hub) stop(ctx context.Context, r *run) error {
 	if r.DispatchedAt == 0 {
 		return h.finish(ctx, r, true, "") // nothing was ever sent
+	}
+	if isSpawn(r) {
+		// A reservation is released only after its worker's exit is verified,
+		// which the holder of the claim does.
+		sp, err := h.store.spawn(ctx, r.ID)
+		if err != nil {
+			return err
+		}
+		if sp.Step.Launched() {
+			return h.observeReservation(ctx, r)
+		}
 	}
 	if r.ChildID == "" {
 		child, err := h.findChild(ctx, r.ID)
@@ -365,6 +388,11 @@ func (h *Hub) move(ctx context.Context, r *run, to contract.State) error {
 	}
 	h.notify()
 	if to.Terminal() {
+		if isSpawn(r) {
+			if err := h.forgetTask(ctx, r.ID); err != nil {
+				return err
+			}
+		}
 		// A slot is free for a pending run.
 		select {
 		case h.wake <- struct{}{}:

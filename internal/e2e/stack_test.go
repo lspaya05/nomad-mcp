@@ -214,21 +214,29 @@ func (s *stack) agent(token string, scope contract.Scope, tree string) *agent {
 		s.t.Fatal(err)
 	}
 	server := &bridge.Server{Hub: client, Snapshots: bridge.NewSnapshotBuilder(tree), Log: slog.New(slog.DiscardHandler)}
+	a := connect(s.t, s.ctx, server)
+	a.tree = tree
+	return a
+}
+
+// connect starts a bridge's MCP server and initializes a session with it.
+func connect(t *testing.T, parent context.Context, server *bridge.Server) *agent {
+	t.Helper()
 	serverIn, clientOut := io.Pipe()
 	clientIn, serverOut := io.Pipe()
-	ctx, cancel := context.WithCancel(s.ctx)
+	ctx, cancel := context.WithCancel(parent)
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
 		_ = server.MCP(ctx).Run(ctx, &mcp.IOTransport{Reader: serverIn, Writer: serverOut})
 	}()
-	s.t.Cleanup(func() {
+	t.Cleanup(func() {
 		cancel()
 		_ = clientOut.Close()
 		_ = clientIn.Close()
 		<-done
 	})
-	a := &agent{t: s.t, in: clientOut, out: bufio.NewReader(clientIn), tree: tree}
+	a := &agent{t: t, in: clientOut, out: bufio.NewReader(clientIn)}
 	// The newest version an SDK client would ask for.
 	a.request("initialize", obj{"protocolVersion": mcp.SupportedProtocolVersions()[0], "capabilities": obj{},
 		"clientInfo": obj{"name": "e2e", "version": "1"}})

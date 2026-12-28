@@ -1,4 +1,4 @@
-# Live test, phases 1 and 2
+# Live test
 
 Nothing below has been run. Do the [setup](../README.md#setup) first, then work down. Record what you saw beside each box; if a step differs from "Expect", stop and keep the output. Sanitize before committing any of it: no machine names, tailnet names, addresses, tokens or real Pane output.
 
@@ -77,7 +77,7 @@ Use a small Go module in a Pane worktree on a machine set up with steps 9 and 10
 
 ### Both clients
 
-- [ ] Claude Code: `/mcp` lists `pane-cluster` with `run`, `status`, `result`, `cancel`.
+- [ ] Claude Code: `/mcp` lists `cluster` with `run`, `status`, `result`, `cancel`.
 - [ ] Codex lists the same four tools, and `run` works there, which shows `env_vars` and `tool_timeout_sec` are right.
 - [ ] A lead Session and a worker Pane can each run, and neither can see the other's run: `status` on it says `NOT_FOUND: run not found`.
 - [ ] A second client credential gets the same `NOT_FOUND` for it.
@@ -120,13 +120,28 @@ Use a small Go module in a Pane worktree on a machine set up with steps 9 and 10
 
 - [ ] Build and run `bridgebench` as in the README's [Benchmark](../README.md#benchmark), on the Pi, the worker and Windows (not tried there by hand). Expect a table with rows for 1 and 10 bridges in under a minute. Record it. Undo: delete `bin/bench`.
 
+## Phase 4: packaging and updates
+
+Needs the signing key and two published releases, `v0.1.0` and `v0.2.0` (see [Releases](../README.md#releases)). Use a test client credential. Keep a copy of `~/.claude.json` and `~/.codex/config.toml` from before.
+
+- [ ] **Release workflow.** It creates a draft with six programs and `manifest.json`, and your rebuild of the same commit gives an identical manifest. Undo: delete the draft.
+- [ ] **First install,** on the Linux worker and the Windows PC: `release verify` passes, `install` asks for the token, both clients list `cluster`, a `run` works. `diff` against your copies shows only the `cluster` entry (or the old `pane-cluster` one replaced); Pane's entry and Pane's tools still work. Undo: `pane-cluster uninstall`.
+- [ ] **Install again.** No file under the [listed places](../README.md#first-install) changes.
+- [ ] **Smart App Control** on the Windows PC: note whether the unsigned programs run at all.
+- [ ] **Scheduled update.** Pin `v0.2.0` with a tab running `v0.1.0`. Within the hour (`systemctl --user list-timers`, or Task Scheduler) `hosts` shows `v0.2.0`; the old tab still answers `status`, a new tab runs `v0.2.0`.
+- [ ] **Rollback.** `pane-cluster rollback`, then wait for a check: it stays on `v0.1.0`.
+- [ ] **Tampered download.** Point a pin at a wrong digest: `update` refuses and nothing changes. Undo: pin the right one.
+- [ ] **Power cut during an update** is tested only with a killed process. Try it only if you accept the risk.
+- [ ] **Hub upgrade.** With an older bridge still running, upgrade the hub: the bridge keeps working, `hosts` marks it, and `hub.db.v1.bak` exists if the schema changed.
+- [ ] **Uninstall** with a tab open keeps that version; after closing it, a second run leaves only the `*.pane-cluster.bak` files.
+
 ## Removing everything
 
 **Deleting `~/nomad-ca` and the hub's data directory cannot be undone.**
 
 This lists what setup creates. **Skip anything that existed before it**, such as a Nomad already installed with its `/etc/nomad.d` and `/opt/nomad`, a `nomad.service` of your own, a clone at `~/nomad-mcp`, Docker or an image you already had.
 
-1. Each client: `claude mcp remove --scope user pane-cluster`, remove the `[mcp_servers.pane-cluster]` block from `~/.codex/config.toml`, and delete the `pane-cluster` binary (`/usr/local/bin/pane-cluster` on Linux) and the `.config/pane-cluster` folder in your home folder.
+1. Each client that used `pane-cluster install`: run `pane-cluster uninstall` (by the launcher's full path). One set up by hand: `claude mcp remove --scope user cluster`, remove the `[mcp_servers.cluster]` block from `~/.codex/config.toml`, and delete the `pane-cluster` binary (`/usr/local/bin/pane-cluster` on Linux) and the `.config/pane-cluster` folder in your home folder.
 2. Pi, for each credential: `sudo -u pane-cluster pane-cluster-hub client revoke -data /var/lib/pane-cluster-hub CLIENT_NAME`.
 3. Pi:
 

@@ -16,16 +16,6 @@ import (
 	"time"
 )
 
-const asBridge = "PANE_CLUSTER_TEST_BRIDGE"
-
-// TestMain lets the test binary run as the real program.
-func TestMain(m *testing.M) {
-	if os.Getenv(asBridge) != "" {
-		main()
-	}
-	os.Exit(m.Run())
-}
-
 // A SIGTERM during an upload must not leave the snapshot behind.
 func TestSIGTERMRemovesSnapshot(t *testing.T) {
 	t.Parallel()

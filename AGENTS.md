@@ -8,14 +8,17 @@ This repository is public. Never commit personal emails, machine names, tailnet 
 
 | Path | Contents |
 |---|---|
-| `cmd/pane-cluster` | Bridge binary |
+| `cmd/pane-cluster` | Bridge binary, with `install`, `update`, `rollback` and `uninstall` |
 | `cmd/hub` | Hub binary; connects it to Nomad |
 | `cmd/runner` | Program inside the runner image |
 | `cmd/bridgebench` | Measures idle bridges |
+| `cmd/release` | Builds a release; makes the signing key, signs and verifies |
 | `internal/contract` | Wire types, run states, limits, validation, HTTP routes, reply text |
 | `internal/bridge` | MCP side; defines `HubClient`, which it consumes |
 | `internal/hub` | Server side; defines `Scheduler`, which it consumes |
 | `internal/nomad` | Implements `hub.Scheduler` |
+| `internal/release` | Manifest, signature, public keys and reproducible build |
+| `internal/install` | Side-by-side versions, launcher, client configs, schedule; defines `Hub`, which it consumes |
 | `internal/runner` | Downloads a snapshot, tests it, uploads the result |
 | `internal/secretfile` | Reads secrets from files only their user can read |
 | `internal/clock` | `Clock` interface and the system clock |
@@ -37,6 +40,15 @@ This repository is public. Never commit personal emails, machine names, tailnet 
 - `cmd/hub` never depends on `internal/bridge`.
 - Only tests import `internal/fakes`.
 - An interface lives in the package that consumes it.
+
+## Release and install rules
+
+- The signing key never enters the repository, CI or a repository secret. `publicKeys` stays empty until the person makes one; tests use throwaway keys.
+- Only the release workflow creates releases, as drafts, started by a person.
+- The layout under the install root (`bin/pane-cluster.version`, `versions/vX.Y.Z/`) must stay readable by every released launcher.
+- In a client's config change only our own entry, byte for byte elsewhere. Refuse what cannot be edited that way.
+- Tests use a temporary home. Never run `install` against the real one.
+- A change to the wire format that an older side cannot read raises `contract.Protocol`; the hub accepts it and the one before.
 
 ## Contract rules
 

@@ -218,6 +218,53 @@ func TestEditRefusesAChangedFile(t *testing.T) {
 	}
 }
 
+// Windows refuses a rename while another program has the file, which may write it
+// and let go before the next attempt. That write must not be replaced.
+func TestEveryRenameAttemptIsChecked(t *testing.T) {
+	t.Parallel()
+	busy, changed := errors.New("busy"), errors.New("changed")
+	retry := func(op func() error) (err error) {
+		for range 3 {
+			if err = op(); !errors.Is(err, busy) {
+				break
+			}
+		}
+		return err
+	}
+	for name, tc := range map[string]struct {
+		writes          bool  // the other program writes during the refused attempt
+		checkErr        error // what the check says once it has
+		renames, checks int
+		want            error
+	}{
+		"written meanwhile":        {true, changed, 1, 2, changed},
+		"only held":                {false, nil, 2, 2, nil},
+		"check fails as busy does": {true, busy, 1, 2, busy},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			renames, checks, written := 0, 0, false
+			err := renameChecked(retry, func() error {
+				renames++
+				if renames == 1 {
+					written = tc.writes
+					return busy
+				}
+				return nil
+			}, func() error {
+				checks++
+				if written {
+					return tc.checkErr
+				}
+				return nil
+			})
+			if !errors.Is(err, tc.want) || renames != tc.renames || checks != tc.checks {
+				t.Errorf("error %v after %d renames and %d checks", err, renames, checks)
+			}
+		})
+	}
+}
+
 func TestEditRefusesADanglingLink(t *testing.T) {
 	t.Parallel()
 	link := filepath.Join(t.TempDir(), "config")

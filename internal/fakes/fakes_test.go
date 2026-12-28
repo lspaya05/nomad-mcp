@@ -48,7 +48,7 @@ func TestSchedulerLostResponse(t *testing.T) {
 func TestSchedulerRejection(t *testing.T) {
 	t.Parallel()
 	s := fakes.NewScheduler()
-	s.RejectNextDispatch()
+	s.FailNext(fakes.MethodDispatch, hub.ErrDispatchRejected)
 	if _, err := s.Dispatch(t.Context(), hub.Dispatch{RunID: "a"}); !errors.Is(err, hub.ErrDispatchRejected) {
 		t.Fatalf("err = %v", err)
 	}
@@ -62,14 +62,14 @@ func TestSchedulerCapacity(t *testing.T) {
 	s := fakes.NewScheduler()
 	s.SetNoCapacity("memory exhausted")
 	id, stopped := dispatch(t, s, "a"), dispatch(t, s, "b")
-	if o := observe(t, s, id); o.State != hub.ChildQueued || o.QueueReason != "memory exhausted" || o.AllocationID != "" {
+	if o := observe(t, s, id); o.State != hub.ChildQueued || o.Reason != "memory exhausted" || o.AllocationID != "" {
 		t.Fatalf("%+v", o)
 	}
 	if err := s.Stop(t.Context(), stopped); err != nil {
 		t.Fatal(err)
 	}
 	s.AddCapacity()
-	if o := observe(t, s, id); o.State != hub.ChildRunning || o.QueueReason != "" || o.AllocationID == "" {
+	if o := observe(t, s, id); o.State != hub.ChildRunning || o.Reason != "" || o.AllocationID == "" {
 		t.Fatalf("%+v", o)
 	}
 	if o := observe(t, s, stopped); o.State != hub.ChildExited || o.AllocationID != "" {
@@ -90,12 +90,12 @@ func TestSchedulerDelayedExitAndLoss(t *testing.T) {
 	if o := observe(t, s, stopped); o.State != hub.ChildRunning {
 		t.Fatalf("exited early: %+v", o)
 	}
-	s.LoseAllocation(lost)
+	s.LoseAllocation(lost, "node down")
 	s.ReleaseExits()
 	if o := observe(t, s, stopped); o.State != hub.ChildExited {
 		t.Fatalf("%+v", o)
 	}
-	if o := observe(t, s, lost); o.State != hub.ChildLost {
+	if o := observe(t, s, lost); o.State != hub.ChildLost || o.Reason != "node down" {
 		t.Fatalf("%+v", o)
 	}
 }
@@ -187,8 +187,8 @@ func TestHubClient(t *testing.T) {
 		Counts:       contract.Counts{Failed: 1},
 		FirstFailure: &contract.Failure{Test: "TestX", Message: strings.Repeat("m", 3000)},
 	}
-	wantCode(t, h.Finish(first.RunID, failed, "the log"), "")
-	wantCode(t, h.Finish(first.RunID, failed, ""), contract.CodeRunFinished)
+	wantCode(t, h.Finish(first.RunID, failed, "the log", "<xml/>"), "")
+	wantCode(t, h.Finish(first.RunID, failed, "", ""), contract.CodeRunFinished)
 
 	res, err := h.Result(ctx, contract.ResultRequest{RunID: first.RunID})
 	if err != nil || res.State != contract.StateFailed || res.Page == nil || len(res.Page.Text) != contract.MaxPageBytes {
@@ -198,8 +198,112 @@ func TestHubClient(t *testing.T) {
 	if err != nil || res.Page.Text != "log" || res.Page.Size != 7 {
 		t.Fatalf("%+v, %v", res.Page, err)
 	}
+	res, err = h.Result(ctx, contract.ResultRequest{RunID: first.RunID, Cursor: "junit:1"})
+	if err != nil || res.Page.Text != "xml/>" || res.JUnitSize != 6 || res.LogSize != 7 {
+		t.Fatalf("%+v, %v", res, err)
+	}
 	canceled, err = h.Cancel(ctx, contract.CancelRequest{RunID: first.RunID})
 	if err != nil || canceled.State != contract.StateFailed {
 		t.Fatalf("cancel changed a finished run: %+v, %v", canceled, err)
 	}
+}
+
+func TestSchedulerUnknownErrors(t *testing.T) {
+	t.Parallel()
+	s, unknown := fakes.NewScheduler(), errors.New("timeout")
+	s.FailNext(fakes.MethodDispatch, unknown)
+	if _, err := s.Dispatch(t.Context(), hub.Dispatch{RunID: "a"}); !errors.Is(err, unknown) {
+		t.Fatalf("err = %v", err)
+	}
+	if _, err := s.FindChild(t.Context(), "a"); !errors.Is(err, hub.ErrChildNotFound) || s.Children() != 0 {
+		t.Fatalf("a failed dispatch left a child: %v", err)
+	}
+	id := dispatch(t, s, "a")
+	for m, call := range map[fakes.Method]func() error{
+		fakes.MethodFindChild:    func() error { _, err := s.FindChild(t.Context(), "a"); return err },
+		fakes.MethodObserve:      func() error { _, err := s.Observe(t.Context(), id); return err },
+		fakes.MethodVerifyRunner: func() error { _, err := s.VerifyRunner(t.Context(), fakes.Token("alloc-"+id)); return err },
+		fakes.MethodStop:         func() error { return s.Stop(t.Context(), id) },
+	} {
+		s.FailNext(m, unknown)
+		if err := call(); !errors.Is(err, unknown) {
+			t.Errorf("%s: %v", m, err)
+		}
+		if o := observe(t, s, id); m == fakes.MethodStop && o.State != hub.ChildRunning {
+			t.Errorf("a failed stop took effect: %+v", o)
+		}
+		if err := call(); err != nil {
+			t.Errorf("%s failed twice: %v", m, err)
+		}
+	}
+}
+
+func TestSchedulerDisconnect(t *testing.T) {
+	t.Parallel()
+	s := fakes.NewScheduler()
+	kept, stopped := dispatch(t, s, "a"), dispatch(t, s, "b")
+	s.Disconnect(kept)
+	s.Disconnect(stopped)
+	if err := s.Stop(t.Context(), stopped); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{kept, stopped} {
+		if o := observe(t, s, id); o.State != hub.ChildDisconnected {
+			t.Fatalf("%+v", o)
+		}
+		s.Reconnect(id)
+	}
+	if a, b := observe(t, s, kept), observe(t, s, stopped); a.State != hub.ChildRunning || b.State != hub.ChildExited {
+		t.Fatalf("%+v, %+v", a, b)
+	}
+}
+
+func TestSchedulerForgetAndExitReason(t *testing.T) {
+	t.Parallel()
+	s := fakes.NewScheduler()
+	id := dispatch(t, s, "a")
+	s.Exit(id, "out of memory")
+	if o := observe(t, s, id); o.State != hub.ChildExited || o.Reason != "out of memory" {
+		t.Fatalf("%+v", o)
+	}
+	s.Forget(id)
+	_, findErr := s.FindChild(t.Context(), "a")
+	_, observeErr := s.Observe(t.Context(), id)
+	if !errors.Is(findErr, hub.ErrChildNotFound) || !errors.Is(observeErr, hub.ErrChildNotFound) {
+		t.Fatalf("%v, %v", findErr, observeErr)
+	}
+	if again := dispatch(t, s, "a"); again == id || s.Children() != 2 {
+		t.Fatalf("second child %q, %d children", again, s.Children())
+	}
+}
+
+func TestHubClientSetState(t *testing.T) {
+	t.Parallel()
+	ctx, h := t.Context(), fakes.NewHubClient()
+	sum := sha256.Sum256(nil)
+	digest := hex.EncodeToString(sum[:])
+	wantCode(t, h.UploadSnapshot(ctx, digest, 0, strings.NewReader("")), "")
+	run, err := h.Submit(ctx, contract.SubmitRequest{
+		RunRequest:     contract.RunRequest{RequestID: "one", Template: "go", Profile: "small"},
+		SnapshotDigest: digest,
+	})
+	wantCode(t, err, "")
+	for _, bad := range []contract.State{contract.StatePassed, contract.StateFailed, "bogus"} {
+		if h.SetState(run.RunID, bad, "") == nil {
+			t.Errorf("SetState accepted %q", bad)
+		}
+	}
+	for _, c := range []struct {
+		state  contract.State
+		reason string
+	}{
+		{contract.StateQueued, "no capacity"}, {contract.StateRunning, ""}, {contract.StateCanceled, ""},
+	} {
+		wantCode(t, h.SetState(run.RunID, c.state, c.reason), "")
+		got, err := h.Status(ctx, contract.StatusRequest{RunID: run.RunID})
+		if err != nil || got.State != c.state || got.Reason != c.reason {
+			t.Errorf("%+v, %v; want %+v", got, err, c)
+		}
+	}
+	wantCode(t, h.SetState(run.RunID, contract.StateRunning, ""), contract.CodeRunFinished)
 }

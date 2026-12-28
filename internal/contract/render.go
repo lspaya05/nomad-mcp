@@ -152,7 +152,7 @@ func RenderError(err error) string {
 }
 
 // RenderResult renders a result. Unfinished, passed and canceled runs stay within
-// MaxStatusReply. Failures, and any page the caller asked for by cursor, stay
+// MaxStatusReply. The first reply names the JUnit cursor if a report exists. Failures, and any page the caller asked for by cursor, stay
 // within MaxFailureReply. When more text exists the last line gives its cursor.
 func RenderResult(r ResultResponse) string {
 	head := "run " + r.RunID + " " + string(r.State)
@@ -166,7 +166,10 @@ func RenderResult(r ResultResponse) string {
 			head += fmt.Sprintf("\ntests: %d passed, %d failed, %d skipped", r.Counts.Passed, r.Counts.Failed, r.Counts.Skipped)
 		}
 		if r.Reason != "" {
-			head += "\nreason: " + clip(r.Reason, 256)
+			head += "\nreason: " + clip(r.Reason, 240)
+		}
+		if r.JUnitSize > 0 {
+			head += "\njunit: cursor " + Cursor{Source: SourceJUnit}.String()
 		}
 		if r.FailedTest != "" {
 			head += "\nfirst failure: " + clip(r.FailedTest, 256)

@@ -88,6 +88,7 @@ func TestValidation(t *testing.T) {
 		"status bad id":            {StatusRequest{"r-xyz", 0}.Validate(), false},
 		"result":                   {ResultRequest{testRunID, ""}.Validate(), true},
 		"result cursor":            {ResultRequest{testRunID, "log:12"}.Validate(), true},
+		"result junit cursor":      {ResultRequest{testRunID, "junit:0"}.Validate(), true},
 		"result cursor source":     {ResultRequest{testRunID, "env:12"}.Validate(), false},
 		"result cursor negative":   {ResultRequest{testRunID, "log:-1"}.Validate(), false},
 		"result cursor not exact":  {ResultRequest{testRunID, "log:01"}.Validate(), false},
@@ -125,13 +126,16 @@ func TestValidation(t *testing.T) {
 
 func TestValidateSnapshotPath(t *testing.T) {
 	t.Parallel()
-	for _, p := range []string{"a.go", "dir/ü b.txt", ".github/ci.yml", ".gitignore", "..a/b"} {
+	for _, p := range []string{"a.go", "dir/ü b.txt", ".github/ci.yml", ".gitignore", "..a/b",
+		"git~x", "git~", "digit~1", "null.go", "com.go", "com10", "console/x", "a b/c.d"} {
 		if err := ValidateSnapshotPath(p); err != nil {
 			t.Errorf("%q: %v", p, err)
 		}
 	}
 	for _, p := range []string{
 		"", ".", "..", "../a", "a/../b", "/a", "a/", "a//b", "./a", `a\b`, "C:/a", "a:b", "a\x00", "a\nb",
+		"git~1/config", "GIT~2", "a/Git~1/x", "NUL", "nul.txt", "a/Con", "aux.go", "COM1", "lpt9.x", "COM¹", "nul .txt", "CONIN$",
+		"a.", "a ", "a./b", ".. /x", "x?y", "a|b", "a<b", "a>b", `a"b`, "a*b",
 		"\xff", ".git/config", "sub/.GIT/x", ".git./x", ".git", strings.Repeat("a", MaxSnapshotPathBytes+1),
 	} {
 		if ValidateSnapshotPath(p) == nil {

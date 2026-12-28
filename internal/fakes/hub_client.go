@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
+	"fmt"
 	"io"
 	"sync"
 
@@ -15,7 +16,7 @@ import (
 var _ bridge.HubClient = (*HubClient)(nil)
 
 // HubClient is a hub seen by a single identity. Runs stay pending until the test
-// calls Finish or Cancel, and Status never waits.
+// calls SetState or Finish, or cancels them. Status never waits.
 type HubClient struct {
 	mu        sync.Mutex
 	snapshots map[string][]byte
@@ -28,7 +29,9 @@ type hubRun struct {
 	inputHash string
 	state     contract.State
 	result    contract.RunnerResult
+	reason    string
 	log       string
+	junit     string
 }
 
 func NewHubClient() *HubClient {
@@ -49,11 +52,29 @@ func (h *HubClient) Snapshot(digest string) []byte {
 	return h.snapshots[digest]
 }
 
-// Finish ends a run as if its runner had uploaded this result and log.
-func (h *HubClient) Finish(runID string, r contract.RunnerResult, log string) error {
+// Finish ends a run as if its runner had uploaded this result, log and
+// JUnit report. Either file may be empty.
+func (h *HubClient) Finish(runID string, r contract.RunnerResult, log, junit string) error {
 	if err := r.Validate(); err != nil {
 		return err
 	}
+	return h.change(runID, func(run *hubRun) {
+		run.state, run.reason, run.result = contract.State(r.Outcome), r.Reason, r
+		run.log, run.junit = log, junit
+	})
+}
+
+// SetState moves an unfinished run to any state that needs no runner result, with
+// the reason that Status reports. It does not check the transition. Use Finish for
+// passed and failed.
+func (h *HubClient) SetState(runID string, state contract.State, reason string) error {
+	if !state.Valid() || state == contract.StatePassed || state == contract.StateFailed {
+		return fmt.Errorf("fake: SetState cannot set %q", state)
+	}
+	return h.change(runID, func(run *hubRun) { run.state, run.reason = state, reason })
+}
+
+func (h *HubClient) change(runID string, f func(*hubRun)) error {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	run, ok := h.runs[runID]
@@ -63,7 +84,7 @@ func (h *HubClient) Finish(runID string, r contract.RunnerResult, log string) er
 	if run.state.Terminal() {
 		return contract.NewError(contract.CodeRunFinished, "run already finished")
 	}
-	run.state, run.result, run.log = contract.State(r.Outcome), r, log
+	f(run)
 	return nil
 }
 
@@ -135,7 +156,7 @@ func (h *HubClient) Status(ctx context.Context, r contract.StatusRequest) (contr
 	if !ok {
 		return contract.StatusResponse{}, contract.NotFound()
 	}
-	return contract.StatusResponse{RunID: r.RunID, State: run.state, Reason: run.result.Reason}, nil
+	return contract.StatusResponse{RunID: r.RunID, State: run.state, Reason: run.reason}, nil
 }
 
 func (h *HubClient) Result(ctx context.Context, r contract.ResultRequest) (contract.ResultResponse, error) {
@@ -152,7 +173,8 @@ func (h *HubClient) Result(ctx context.Context, r contract.ResultRequest) (contr
 	if !run.state.Terminal() {
 		return resp, nil
 	}
-	resp.Reason, resp.Counts, resp.LogSize = run.result.Reason, run.result.Counts, len(run.log)
+	resp.Reason, resp.Counts = run.reason, run.result.Counts
+	resp.LogSize, resp.JUnitSize = len(run.log), len(run.junit)
 	failure := ""
 	if f := run.result.FirstFailure; f != nil {
 		resp.FailedTest, failure = f.Test, f.Message
@@ -167,8 +189,11 @@ func (h *HubClient) Result(ctx context.Context, r contract.ResultRequest) (contr
 		return resp, nil
 	}
 	text := failure
-	if c.Source == contract.SourceLog {
+	switch c.Source {
+	case contract.SourceLog:
 		text = run.log
+	case contract.SourceJUnit:
+		text = run.junit
 	}
 	start := min(c.Offset, len(text))
 	end := min(start+contract.MaxPageBytes, len(text))
@@ -188,7 +213,7 @@ func (h *HubClient) Cancel(ctx context.Context, r contract.CancelRequest) (contr
 		return contract.CancelResponse{}, contract.NotFound()
 	}
 	if !run.state.Terminal() {
-		run.state = contract.StateCanceling
+		run.state, run.reason = contract.StateCanceling, ""
 	}
 	return contract.CancelResponse{RunID: r.RunID, State: run.state}, nil
 }

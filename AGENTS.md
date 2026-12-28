@@ -31,7 +31,7 @@ Planned: `internal/nomad` (implements `hub.Scheduler`), `cmd/runner`, `jobs/`, `
 ## Contract rules
 
 - Change states only in the `transitions` table, and decide endings with `FinalState`.
-- An accepted runner result finishes the run at once, so the runner uploads the log and JUnit first. An exit without a result is `canceled` if the run was canceling, else `infra_error`. A lost allocation never confirms a cancel.
+- An accepted runner result finishes the run at once, so the runner uploads the log and JUnit first. After a stop signal it uploads no result for interrupted tests, or the canceled run would be recorded as failed. An exit without a result is `canceled` if the run was canceling, else `infra_error`. A lost allocation never confirms a cancel.
 - The hub takes the client ID from the verified credential. The scope header is only the client's claim.
 - Report a run the caller does not own with `contract.NotFound()`, the same as a missing one.
 - Snapshots belong to the client that uploaded them. Submitting a digest that this client did not upload is `SNAPSHOT_MISSING`.
@@ -41,12 +41,14 @@ Planned: `internal/nomad` (implements `hub.Scheduler`), `cmd/runner`, `jobs/`, `
 ## Commands
 
 ```
-go test ./...
+go test -count=1 ./...
 go vet ./...
 gofmt -l .
-go test -race ./...    # needs a C compiler
+go test -race -count=1 ./...    # needs a C compiler
 CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build ./...
 ```
+
+Keep `-count=1`: the test cache cannot see what `internal/archtest` reads through `go list`, so a cached pass proves nothing.
 
 CI runs all of these in parallel jobs, with tests on Linux and Windows.
 

@@ -62,14 +62,23 @@ func TestRepliesStayWithinBudget(t *testing.T) {
 				if st == StatePassed || st == StateCanceled || !st.Terminal() {
 					max = MaxStatusReply
 				}
-				check(string(st), RenderResult(ResultResponse{
-					RunID: testRunID, State: st, Reason: s, Counts: counts, FailedTest: s, LogSize: MaxLogBytes,
-				}), max)
+				failed := ""
+				if st == StateFailed {
+					failed = s
+				}
+				text := RenderResult(ResultResponse{
+					RunID: testRunID, State: st, Reason: s, Counts: counts, FailedTest: failed,
+					LogSize: MaxLogBytes, JUnitSize: MaxJUnitBytes,
+				})
+				check(string(st), text, max)
+				if st.Terminal() && (!strings.Contains(text, "\njunit: cursor junit:0") || !strings.HasSuffix(text, "\nmore: cursor log:0")) {
+					t.Errorf("%s: a cursor is missing from %q", st, text)
+				}
 			}
-			for _, src := range []Source{SourceFailure, SourceLog} {
+			for _, src := range []Source{SourceFailure, SourceLog, SourceJUnit} {
 				text := RenderResult(ResultResponse{
 					RunID: testRunID, State: StateFailed, Reason: s, Counts: counts, FailedTest: s,
-					LogSize: MaxLogBytes, Page: &Page{Source: src, Size: MaxLogBytes, Text: s},
+					LogSize: MaxLogBytes, JUnitSize: MaxJUnitBytes, Page: &Page{Source: src, Size: MaxLogBytes, Text: s},
 				})
 				check("page "+string(src), text, MaxFailureReply)
 				if !strings.Contains(text, "\nmore: cursor "+string(src)+":") {
@@ -94,6 +103,11 @@ func TestRenderText(t *testing.T) {
 		"failed": {RenderResult(ResultResponse{RunID: testRunID, State: StateFailed, Counts: Counts{Failed: 1},
 			FailedTest: "TestX", Page: &Page{SourceFailure, 0, 4, "boom"}}),
 			"run " + testRunID + " failed\ntests: 0 passed, 1 failed, 0 skipped\nfirst failure: TestX\nboom"},
+		"passed with junit": {RenderResult(ResultResponse{RunID: testRunID, State: StatePassed, LogSize: 9, JUnitSize: 5}),
+			"run " + testRunID + " passed\ntests: 0 passed, 0 failed, 0 skipped\njunit: cursor junit:0\nmore: cursor log:0"},
+		"last junit page": {RenderResult(ResultResponse{RunID: testRunID, State: StatePassed, LogSize: 9, JUnitSize: 5,
+			Page: &Page{SourceJUnit, 0, 5, "<a/>\n"}}),
+			"run " + testRunID + " passed\njunit from byte 0 of 5\n<a/>\n"},
 		"last log page": {RenderResult(ResultResponse{RunID: testRunID, State: StateFailed, FailedTest: "TestX",
 			LogSize: 9, Page: &Page{SourceLog, 5, 9, "tail"}}),
 			"run " + testRunID + " failed\nlog from byte 5 of 9\ntail"},

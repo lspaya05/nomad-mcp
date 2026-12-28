@@ -17,14 +17,26 @@ var ErrLostResponse = errors.New("fake: dispatch response lost")
 // Scheduler runs child jobs in memory. By default a dispatched child runs at
 // once and keeps running until Exit or Stop.
 type Scheduler struct {
-	mu          sync.Mutex
-	children    map[string]*child // by child job ID
-	byRun       map[string]string // run ID to child job ID
-	loseNext    bool
-	rejectNext  bool
-	queueReason string // non-empty means no capacity
-	holdExits   bool
+	mu         sync.Mutex
+	children   map[string]*child // by child job ID
+	created    int
+	byRun      map[string]string // run ID to child job ID
+	loseNext   bool
+	failNext   map[Method]error
+	noCapacity string // non-empty means no capacity
+	holdExits  bool
 }
+
+// Method names a Scheduler method for FailNext.
+type Method string
+
+const (
+	MethodDispatch     Method = "Dispatch"
+	MethodFindChild    Method = "FindChild"
+	MethodObserve      Method = "Observe"
+	MethodStop         Method = "Stop"
+	MethodVerifyRunner Method = "VerifyRunner"
+)
 
 type child struct {
 	hub.Observation
@@ -32,24 +44,32 @@ type child struct {
 }
 
 func NewScheduler() *Scheduler {
-	return &Scheduler{children: map[string]*child{}, byRun: map[string]string{}}
+	return &Scheduler{children: map[string]*child{}, byRun: map[string]string{}, failNext: map[Method]error{}}
+}
+
+// begin locks the fake. The caller must unlock it, also after an error.
+func (s *Scheduler) begin(ctx context.Context, m Method) error {
+	s.mu.Lock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	err := s.failNext[m]
+	delete(s.failNext, m)
+	return err
 }
 
 func (s *Scheduler) Dispatch(ctx context.Context, d hub.Dispatch) (string, error) {
-	if err := ctx.Err(); err != nil {
-		return "", err
-	}
-	s.mu.Lock()
+	err := s.begin(ctx, MethodDispatch)
 	defer s.mu.Unlock()
-	if s.rejectNext {
-		s.rejectNext = false
-		return "", hub.ErrDispatchRejected
+	if err != nil {
+		return "", err
 	}
 	id, ok := s.byRun[d.RunID]
 	if !ok {
-		id = fmt.Sprintf("child-%d", len(s.children)+1)
-		c := &child{Observation: hub.Observation{ChildJobID: id, State: hub.ChildQueued, QueueReason: s.queueReason}}
-		if s.queueReason == "" {
+		s.created++
+		id = fmt.Sprintf("child-%d", s.created)
+		c := &child{Observation: hub.Observation{ChildJobID: id, State: hub.ChildQueued, Reason: s.noCapacity}}
+		if s.noCapacity == "" {
 			c.place()
 		}
 		s.children[id], s.byRun[d.RunID] = c, id
@@ -62,15 +82,15 @@ func (s *Scheduler) Dispatch(ctx context.Context, d hub.Dispatch) (string, error
 }
 
 func (c *child) place() {
-	c.State, c.QueueReason, c.AllocationID = hub.ChildRunning, "", "alloc-"+c.ChildJobID
+	c.State, c.Reason, c.AllocationID = hub.ChildRunning, "", "alloc-"+c.ChildJobID
 }
 
 func (s *Scheduler) FindChild(ctx context.Context, runID string) (string, error) {
-	if err := ctx.Err(); err != nil {
+	err := s.begin(ctx, MethodFindChild)
+	defer s.mu.Unlock()
+	if err != nil {
 		return "", err
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	if id, ok := s.byRun[runID]; ok {
 		return id, nil
 	}
@@ -78,11 +98,11 @@ func (s *Scheduler) FindChild(ctx context.Context, runID string) (string, error)
 }
 
 func (s *Scheduler) Observe(ctx context.Context, childJobID string) (hub.Observation, error) {
-	if err := ctx.Err(); err != nil {
+	err := s.begin(ctx, MethodObserve)
+	defer s.mu.Unlock()
+	if err != nil {
 		return hub.Observation{}, err
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	if c, ok := s.children[childJobID]; ok {
 		return c.Observation, nil
 	}
@@ -90,30 +110,30 @@ func (s *Scheduler) Observe(ctx context.Context, childJobID string) (hub.Observa
 }
 
 func (s *Scheduler) Stop(ctx context.Context, childJobID string) error {
-	if err := ctx.Err(); err != nil {
+	err := s.begin(ctx, MethodStop)
+	defer s.mu.Unlock()
+	if err != nil {
 		return err
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	c, ok := s.children[childJobID]
 	if !ok {
 		return hub.ErrChildNotFound
 	}
 	c.stopping = true
 	if c.State == hub.ChildQueued || (c.State == hub.ChildRunning && !s.holdExits) {
-		c.exit()
+		c.exit("")
 	}
 	return nil
 }
 
-func (c *child) exit() { c.State, c.QueueReason = hub.ChildExited, "" }
+func (c *child) exit(reason string) { c.State, c.Reason = hub.ChildExited, reason }
 
 func (s *Scheduler) VerifyRunner(ctx context.Context, token string) (string, error) {
-	if err := ctx.Err(); err != nil {
+	err := s.begin(ctx, MethodVerifyRunner)
+	defer s.mu.Unlock()
+	if err != nil {
 		return "", err
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	for _, c := range s.children {
 		if c.AllocationID != "" && token == Token(c.AllocationID) {
 			return c.AllocationID, nil
@@ -129,16 +149,18 @@ func Token(allocationID string) string { return "token-" + allocationID }
 // with ErrLostResponse.
 func (s *Scheduler) LoseNextDispatchResponse() { s.set(func() { s.loseNext = true }) }
 
-// RejectNextDispatch makes the next Dispatch fail with ErrDispatchRejected.
-func (s *Scheduler) RejectNextDispatch() { s.set(func() { s.rejectNext = true }) }
+// FailNext makes the next call of a method return err and do nothing else. For
+// Dispatch, hub.ErrDispatchRejected is a refusal and any other error is an
+// unknown answer that left no child.
+func (s *Scheduler) FailNext(m Method, err error) { s.set(func() { s.failNext[m] = err }) }
 
 // SetNoCapacity leaves later children queued with this reason.
-func (s *Scheduler) SetNoCapacity(reason string) { s.set(func() { s.queueReason = reason }) }
+func (s *Scheduler) SetNoCapacity(reason string) { s.set(func() { s.noCapacity = reason }) }
 
 // AddCapacity places every queued child and ends SetNoCapacity.
 func (s *Scheduler) AddCapacity() {
 	s.set(func() {
-		s.queueReason = ""
+		s.noCapacity = ""
 		for _, c := range s.children {
 			if c.State == hub.ChildQueued {
 				c.place()
@@ -156,25 +178,61 @@ func (s *Scheduler) ReleaseExits() {
 		s.holdExits = false
 		for _, c := range s.children {
 			if c.stopping && c.State == hub.ChildRunning {
-				c.exit()
+				c.exit("")
 			}
 		}
 	})
 }
 
-// Exit ends a child on its own, as when its process finishes.
-func (s *Scheduler) Exit(childJobID string) { s.set(func() { s.children[childJobID].exit() }) }
+// Exit ends a child on its own, as when its process finishes or is killed. The
+// reason may be empty.
+func (s *Scheduler) Exit(childJobID, reason string) {
+	s.set(func() { s.children[childJobID].exit(reason) })
+}
 
 // LoseAllocation marks a child lost, as when its machine disappears for good.
-func (s *Scheduler) LoseAllocation(childJobID string) {
-	s.set(func() { s.children[childJobID].State = hub.ChildLost })
+func (s *Scheduler) LoseAllocation(childJobID, reason string) {
+	s.set(func() {
+		c := s.children[childJobID]
+		c.State, c.Reason = hub.ChildLost, reason
+	})
+}
+
+// Disconnect makes a running child's machine unreachable until Reconnect. A Stop
+// takes effect only after that.
+func (s *Scheduler) Disconnect(childJobID string) {
+	s.set(func() { s.children[childJobID].State = hub.ChildDisconnected })
+}
+
+// Reconnect ends Disconnect. The child runs again, or exits if it was stopped.
+func (s *Scheduler) Reconnect(childJobID string) {
+	s.set(func() {
+		c := s.children[childJobID]
+		c.State = hub.ChildRunning
+		if c.stopping && !s.holdExits {
+			c.exit("")
+		}
+	})
+}
+
+// Forget drops a child, as when the scheduler garbage-collects it. Dispatching
+// its run again creates a second child, which Children counts.
+func (s *Scheduler) Forget(childJobID string) {
+	s.set(func() {
+		delete(s.children, childJobID)
+		for run, id := range s.byRun {
+			if id == childJobID {
+				delete(s.byRun, run)
+			}
+		}
+	})
 }
 
 // Children returns how many child jobs were ever created.
 func (s *Scheduler) Children() int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return len(s.children)
+	return s.created
 }
 
 func (s *Scheduler) set(f func()) {

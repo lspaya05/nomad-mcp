@@ -71,5 +71,8 @@ type Observation struct {
 	ChildJobID   string
 	AllocationID string // empty until placed
 	State        ChildState
-	QueueReason  string // why a queued child has no allocation, if known
+	// Reason says why the child is queued, exited or lost, if known: for example
+	// no capacity, out of memory or a failed image pull. The hub passes it on as
+	// the reason of a queued or infra_error run.
+	Reason string
 }

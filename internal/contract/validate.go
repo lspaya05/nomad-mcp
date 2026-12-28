@@ -170,24 +170,54 @@ func (r RunnerResult) Validate() error {
 }
 
 // ValidateSnapshotPath accepts only a clean, relative, slash-separated path that
-// is safe to extract on Linux and Windows. The builder and the runner both apply
-// it, because the runner must not trust the archive.
+// is safe to extract on Linux and Windows. The rules are the same on every OS, so
+// a snapshot is valid everywhere or nowhere. The builder and the runner both apply
+// them, because the runner must not trust the archive.
 func ValidateSnapshotPath(p string) error {
 	if len(p) > MaxSnapshotPathBytes || p == "." || !fs.ValidPath(p) {
 		return invalid("snapshot path is not a clean relative path")
 	}
 	for _, r := range p {
-		if r < 0x20 || r == 0x7f || r == '\\' || r == ':' {
+		if r < 0x20 || r == 0x7f || strings.ContainsRune(`\:<>"|?*`, r) {
 			return invalid("snapshot path contains an unsupported character")
 		}
 	}
 	for part := range strings.SplitSeq(p, "/") {
-		// Windows drops trailing dots and spaces, so ".git." would open ".git".
-		if strings.EqualFold(strings.TrimRight(part, ". "), ".git") {
+		// Windows drops trailing dots and spaces, so "a." would overwrite "a".
+		if strings.TrimRight(part, ". ") != part {
+			return invalid("snapshot path has a component ending in a dot or space")
+		}
+		if isGitDir(part) {
 			return invalid("snapshot path is inside .git")
+		}
+		if isWindowsDevice(part) {
+			return invalid("snapshot path uses a reserved Windows name")
 		}
 	}
 	return nil
+}
+
+// isGitDir matches .git and its Windows short names, such as GIT~1.
+func isGitDir(part string) bool {
+	part = strings.ToLower(part)
+	n, short := strings.CutPrefix(part, "git~")
+	return part == ".git" || (short && n != "" && strings.Trim(n, digits) == "")
+}
+
+// isWindowsDevice matches names that Windows opens as a device, with or without
+// an extension.
+func isWindowsDevice(part string) bool {
+	base, _, _ := strings.Cut(part, ".")
+	base = strings.ToUpper(strings.TrimRight(base, " "))
+	switch base {
+	case "CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$":
+		return true
+	}
+	n, ok := strings.CutPrefix(base, "COM")
+	if !ok {
+		n, ok = strings.CutPrefix(base, "LPT")
+	}
+	return ok && utf8.RuneCountInString(n) == 1 && strings.Contains("123456789\u00b9\u00b2\u00b3", n)
 }
 
 // Source names the text that a result page is cut from.
@@ -196,6 +226,7 @@ type Source string
 const (
 	SourceFailure Source = "failure" // the first failure's message
 	SourceLog     Source = "log"     // the uploaded log
+	SourceJUnit   Source = "junit"   // the uploaded JUnit report
 )
 
 // Cursor is a byte position in one source. Its text form is "log:1234".
@@ -212,7 +243,7 @@ func ParseCursor(s string) (Cursor, error) {
 	n, err := strconv.Atoi(offset)
 	c := Cursor{Source: Source(source), Offset: n}
 	if err != nil || n < 0 || n > MaxLogBytes || c.String() != s ||
-		(c.Source != SourceFailure && c.Source != SourceLog) {
+		(c.Source != SourceFailure && c.Source != SourceLog && c.Source != SourceJUnit) {
 		return Cursor{}, invalid("cursor is malformed")
 	}
 	return c, nil

@@ -87,7 +87,9 @@ type ResultResponse struct {
 	Reason     string `json:"reason,omitempty"`
 	Counts     Counts `json:"counts"`
 	FailedTest string `json:"failed_test,omitempty"`
-	LogSize    int    `json:"log_size,omitempty"`
+	// LogSize and JUnitSize are the stored sizes in bytes, or 0 without an upload.
+	LogSize   int `json:"log_size,omitempty"`
+	JUnitSize int `json:"junit_size,omitempty"`
 	// Page is the text at the requested cursor. Without a cursor it is the start
 	// of the first failure's message, or nil when there is no failure.
 	Page *Page `json:"page,omitempty"`
@@ -120,6 +122,10 @@ type Failure struct {
 
 // RunnerResult is the runner's verdict. Uploading it finishes the run, so the
 // runner uploads its artifacts first.
+//
+// A runner that gets a stop signal must not upload a result for the tests it
+// interrupted. An uploaded outcome wins, so the canceled run would be recorded as
+// failed.
 type RunnerResult struct {
 	Outcome      Outcome  `json:"outcome"`
 	Counts       Counts   `json:"counts"`

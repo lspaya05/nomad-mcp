@@ -133,17 +133,49 @@ func TestDispatch(t *testing.T) {
 			t.Errorf("idempotency token %q", got)
 		}
 		// A repeated dispatch names the child and carries no evaluation.
-		res := m{"DispatchedJobID": childID}
+		res := m{"DispatchedJobID": childID, "JobCreateIndex": 42}
 		if calls++; calls == 1 {
 			res["EvalID"] = "eval-1"
 		}
 		_ = json.NewEncoder(w).Encode(res)
+	})
+	f.on("GET /v1/job/"+childID, func(w http.ResponseWriter, r *http.Request) {
+		// The read must not be answered from before the dispatch.
+		if q := r.URL.Query(); q.Get("index") != "41" || q.Get("wait") == "" || q.Has("stale") {
+			t.Errorf("confirming query %v", q)
+		}
+		_ = json.NewEncoder(w).Encode(m{"ID": childID})
 	})
 	s := f.scheduler(t, fakes.NewClock())
 	for range 2 {
 		if got, err := s.Dispatch(t.Context(), dispatch); got != childID || err != nil {
 			t.Fatalf("got %q, %v", got, err)
 		}
+	}
+}
+
+// Of two concurrent dispatches Nomad stores one child and names both.
+func TestDispatchNamingAChildThatIsNotThere(t *testing.T) {
+	t.Parallel()
+	for name, c := range map[string]struct {
+		status int
+		body   string
+	}{
+		"dropped":      {404, "job not found"},
+		"unreadable":   {500, "No cluster leader"},
+		"read refused": {403, "Permission denied"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			f := newFake(t)
+			f.json(dispatchKey, m{"DispatchedJobID": childID, "JobCreateIndex": 42})
+			f.fail("GET /v1/job/"+childID, c.status, c.body)
+			got, err := f.scheduler(t, fakes.NewClock()).Dispatch(t.Context(), dispatch)
+			// Unknown: a child may exist under another ID.
+			if got != "" || err == nil || errors.Is(err, hub.ErrDispatchRejected) || errors.Is(err, hub.ErrChildNotFound) {
+				t.Errorf("got %q, %v", got, err)
+			}
+		})
 	}
 }
 
@@ -245,8 +277,16 @@ func TestFindChildPaginates(t *testing.T) {
 }
 
 func alloc(id, status string, index int, events ...m) m {
-	return m{"ID": id, "ClientStatus": status, "CreateIndex": index,
-		"TaskStates": m{"runner": m{"Events": events}}}
+	task := map[string]string{"pending": "pending", "running": "running", "unknown": "running"}[status]
+	if task == "" {
+		task = "dead"
+	}
+	return withTask(task, m{"ID": id, "ClientStatus": status, "CreateIndex": index}, events...)
+}
+
+func withTask(state string, a m, events ...m) m {
+	a["TaskStates"] = m{"runner": m{"State": state, "Events": events}}
+	return a
 }
 
 func eval(status string, index int, failed m) m {
@@ -294,8 +334,20 @@ func TestObserve(t *testing.T) {
 		"disconnected":        {job: stopped, allocs: []m{alloc("a", "unknown", 1)}, state: "disconnected", alloc: "a"},
 		"lost":                {job: live, allocs: []m{alloc("a", "lost", 1)}, state: "lost", alloc: "a", reason: "the worker was lost"},
 		"unrecognized status": {job: live, allocs: []m{alloc("a", "new", 1)}, state: "disconnected", alloc: "a"},
-		"a running replacement wins": {job: live, state: "running", alloc: "b",
-			allocs: []m{alloc("a", "complete", 1), alloc("b", "running", 2), alloc("c", "lost", 3)}},
+		"a running replacement wins over an exit": {job: live, state: "running", alloc: "b",
+			allocs: []m{alloc("a", "complete", 1), alloc("b", "running", 2)}},
+		"a pending replacement does not hide a loss": {job: live, state: "lost", alloc: "a", reason: "the worker was lost",
+			allocs: []m{alloc("a", "lost", 1), alloc("b", "pending", 2)}},
+		"a running replacement does not hide a loss": {job: live, state: "lost", alloc: "a", reason: "the worker was lost",
+			allocs: []m{alloc("b", "running", 2), alloc("a", "lost", 1)}},
+		"the first of two losses": {job: live, state: "lost", alloc: "a", reason: "the worker was lost",
+			allocs: []m{alloc("b", "lost", 2), alloc("a", "lost", 1), alloc("c", "running", 3)}},
+		"complete while the task still runs": {job: live, state: "running", alloc: "a",
+			allocs: []m{withTask("running", alloc("a", "complete", 1))}},
+		"failed while the task is pending": {job: live, state: "running", alloc: "a",
+			allocs: []m{withTask("pending", alloc("a", "failed", 1))}},
+		"a task still running outweighs a newer exit": {job: live, state: "running", alloc: "a",
+			allocs: []m{withTask("running", alloc("a", "complete", 1)), alloc("b", "complete", 2)}},
 		"a lost one is not hidden by an exit": {job: live, state: "lost", alloc: "a", reason: "the worker was lost",
 			allocs: []m{alloc("a", "lost", 1), alloc("b", "complete", 2)}},
 		"newest of equals": {job: live, state: "exited", alloc: "b",

@@ -1,6 +1,7 @@
 package nomad_test
 
 import (
+	"context"
 	"crypto"
 	"crypto/hmac"
 	"crypto/rand"
@@ -147,6 +148,27 @@ func TestVerifyRunner(t *testing.T) {
 				t.Errorf("got %q, %v", got, err)
 			}
 		})
+	}
+}
+
+// A caller that gives up must not reset the limit on requests to Nomad.
+func TestCanceledVerificationsAreLimited(t *testing.T) {
+	t.Parallel()
+	f := newFake(t)
+	f.json(jwksKey, jwks(map[string]*rsa.PrivateKey{"k1": signingKey()}))
+	s := f.scheduler(t, fakes.NewClock())
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	header := goodHeader()
+	header["kid"] = "unknown"
+	token := sign(signingKey(), header, goodClaims(time.Now()))
+	for range 5 {
+		if _, err := s.VerifyRunner(ctx, token); err == nil {
+			t.Fatal("accepted")
+		}
+	}
+	if got := f.seen(); len(got) != 1 {
+		t.Errorf("requests %v", got)
 	}
 }
 

@@ -1,6 +1,7 @@
 package nomad
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"maps"
@@ -48,18 +49,39 @@ func (s *Scheduler) Observe(ctx context.Context, childJobID string) (hub.Observa
 	return o, nil
 }
 
-// rank orders allocations by how much they say about the child: one that still
-// runs outweighs one that may, and an unconfirmed end outweighs a confirmed one.
+// Task states of an allocation that may still have a process.
+const (
+	taskPending = "pending"
+	taskRunning = "running"
+)
+
+// status is the client status, corrected for max_run_duration: the worker
+// reports "complete" before it kills the tasks, so the task states decide.
+func status(a *api.AllocationListStub) string {
+	if a.ClientStatus == api.AllocClientStatusComplete || a.ClientStatus == api.AllocClientStatusFailed {
+		for _, t := range a.TaskStates {
+			if t != nil && (t.State == taskPending || t.State == taskRunning) {
+				return api.AllocClientStatusRunning
+			}
+		}
+	}
+	return a.ClientStatus
+}
+
+// rank orders allocations by how much they say about the child. A lost one
+// outweighs all: Nomad may place a replacement, which would test the run again
+// and must not hide the loss. Otherwise one that still runs outweighs one that
+// may, and that outweighs a confirmed end.
 func rank(clientStatus string) int {
 	switch clientStatus {
+	case allocLost:
+		return 5
 	case api.AllocClientStatusRunning:
 		return 4
 	case allocUnknown:
 		return 3
 	case api.AllocClientStatusPending:
 		return 2
-	case allocLost:
-		return 1
 	case api.AllocClientStatusComplete, api.AllocClientStatusFailed:
 		return 0
 	}
@@ -71,13 +93,18 @@ func observe(job *api.Job, evals []*api.Evaluation, allocs []*api.AllocationList
 		return unplaced(job, evals)
 	}
 	a := slices.MaxFunc(allocs, func(a, b *api.AllocationListStub) int {
-		if d := rank(a.ClientStatus) - rank(b.ClientStatus); d != 0 {
+		if d := rank(status(a)) - rank(status(b)); d != 0 {
 			return d
 		}
-		return int(int64(a.CreateIndex) - int64(b.CreateIndex))
+		// Of several lost ones the first is the run's own; otherwise the newest
+		// says the most.
+		if a.ClientStatus == allocLost {
+			return cmp.Compare(b.CreateIndex, a.CreateIndex)
+		}
+		return cmp.Compare(a.CreateIndex, b.CreateIndex)
 	})
 	o := hub.Observation{AllocationID: a.ID}
-	switch a.ClientStatus {
+	switch status(a) {
 	case api.AllocClientStatusRunning:
 		o.State = hub.ChildRunning
 	case api.AllocClientStatusPending:

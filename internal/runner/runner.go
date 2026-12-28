@@ -69,8 +69,9 @@ func infra(format string, args ...any) contract.RunnerResult {
 }
 
 // Run tests the snapshot and reports to the hub. Canceling ctx means a stop
-// signal: the tests are killed and nothing is uploaded for them. The error says
-// that no verdict reached the hub.
+// signal: the tests are killed and nothing is uploaded for them. A refused
+// snapshot download ends the run at once, also with nothing uploaded. The error
+// says that no verdict reached the hub.
 func Run(ctx context.Context, c Config) error {
 	if err := c.validate(); err != nil {
 		return err
@@ -80,27 +81,37 @@ func Run(ctx context.Context, c Config) error {
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}}
 
-	result, junit := r.test(ctx)
+	result, junit, err := r.test(ctx)
 	if ctx.Err() != nil {
 		return fmt.Errorf("stopped before a result: %w", context.Cause(ctx))
+	}
+	if err != nil {
+		return err
 	}
 
 	// The tests are over, so a stop signal no longer withholds their result.
 	return r.upload(context.WithoutCancel(ctx), result, junit)
 }
 
-func (r *run) test(ctx context.Context) (contract.RunnerResult, []byte) {
+// test returns the verdict to upload, or an error if there is none to give.
+func (r *run) test(ctx context.Context) (contract.RunnerResult, []byte, error) {
 	work, err := os.MkdirTemp(r.TempDir, "run-")
 	if err != nil {
-		return infra("no work directory: %v", err), nil
+		return infra("no work directory: %v", err), nil, nil
 	}
 	defer os.RemoveAll(work)
 
 	src := filepath.Join(work, "src")
 	if err := r.fetch(ctx, filepath.Join(work, "snapshot"), src); err != nil {
-		return infra("%v", err), nil
+		// The hub refuses a runner whose allocation is not the run's own, for
+		// example a replacement. It has no business testing or reporting.
+		if refused(err) {
+			return contract.RunnerResult{}, nil, err
+		}
+		return infra("%v", err), nil, nil
 	}
-	return r.goTest(ctx, src)
+	result, junit := r.goTest(ctx, src)
+	return result, junit, nil
 }
 
 // fetch downloads the snapshot, checks its digest and only then unpacks it.
@@ -112,7 +123,9 @@ func (r *run) fetch(ctx context.Context, archive, dir string) error {
 	defer f.Close()
 
 	hash := sha256.New()
-	err = r.do(ctx, http.MethodGet, contract.RunnerSnapshotPath(r.RunID, r.Digest), "", nil, func(body io.Reader) error {
+	phaseCtx, cancel := context.WithTimeout(ctx, downloadPhase.limit)
+	defer cancel()
+	err = r.do(phaseCtx, downloadPhase, http.MethodGet, contract.RunnerSnapshotPath(r.RunID, r.Digest), "", nil, func(body io.Reader) error {
 		hash.Reset()
 		if err := errors.Join(f.Truncate(0), rewind(f)); err != nil {
 			return err
@@ -222,6 +235,8 @@ func testEnv(env []string) []string {
 // result finishes the run. A lost artifact does not withhold the verdict.
 func (r *run) upload(ctx context.Context, result contract.RunnerResult, junit []byte) error {
 	var lost []error
+	artifacts, cancel := context.WithTimeout(ctx, artifactPhase.limit)
+	defer cancel()
 	for _, a := range []struct {
 		name        contract.Artifact
 		contentType string
@@ -233,7 +248,7 @@ func (r *run) upload(ctx context.Context, result contract.RunnerResult, junit []
 		if len(a.body) == 0 {
 			continue
 		}
-		err := r.do(ctx, http.MethodPut, contract.RunnerArtifactPath(r.RunID, a.name), a.contentType, a.body, nil)
+		err := r.do(artifacts, artifactPhase, http.MethodPut, contract.RunnerArtifactPath(r.RunID, a.name), a.contentType, a.body, nil)
 		if errors.Is(err, errRunFinished) {
 			return err
 		}
@@ -248,7 +263,9 @@ func (r *run) upload(ctx context.Context, result contract.RunnerResult, junit []
 	if err != nil {
 		return err
 	}
-	if err := r.do(ctx, http.MethodPut, contract.RunnerResultPath(r.RunID), contract.ContentTypeJSON, body, nil); err != nil {
+	last, cancelLast := context.WithTimeout(ctx, resultPhase.limit)
+	defer cancelLast()
+	if err := r.do(last, resultPhase, http.MethodPut, contract.RunnerResultPath(r.RunID), contract.ContentTypeJSON, body, nil); err != nil {
 		return errors.Join(append(lost, fmt.Errorf("upload result: %w", err))...)
 	}
 	for _, err := range lost {

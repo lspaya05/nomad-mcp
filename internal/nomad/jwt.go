@@ -36,12 +36,15 @@ const (
 	// refreshInterval bounds how often tokens with unknown keys reach Nomad.
 	keysMaxAge      = time.Hour
 	refreshInterval = 30 * time.Second
+	fetchTimeout    = 10 * time.Second
 )
 
 // keySet caches Nomad's public keys.
 type keySet struct {
 	client *api.Client
 	clock  clock.Clock
+	// timeout bounds one fetch, during which other verifications wait.
+	timeout time.Duration
 
 	mu      sync.Mutex
 	keys    map[string]*rsa.PublicKey // by key ID
@@ -51,7 +54,7 @@ type keySet struct {
 }
 
 func newKeySet(client *api.Client, c clock.Clock) *keySet {
-	return &keySet{client: client, clock: c}
+	return &keySet{client: client, clock: c, timeout: fetchTimeout}
 }
 
 // key returns the public key with this ID, nil if Nomad has no such key.
@@ -61,12 +64,12 @@ func (s *keySet) key(ctx context.Context, id string) (*rsa.PublicKey, error) {
 	now := s.clock.Now()
 	_, known := s.keys[id]
 	if (!known || now.Sub(s.fetched) >= keysMaxAge) && (s.tried.IsZero() || now.Sub(s.tried) >= refreshInterval) {
-		keys, err := s.fetch(ctx)
-		// A caller that gave up says nothing about Nomad, so it may not hold
-		// off the next caller.
-		if ctx.Err() == nil {
-			s.tried, s.lastErr = now, err
-		}
+		// The fetch serves every caller, so one that gives up neither ends it
+		// nor escapes the refresh limit.
+		fetchCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), s.timeout)
+		keys, err := s.fetch(fetchCtx)
+		cancel()
+		s.tried, s.lastErr = now, err
 		if err == nil {
 			s.keys, s.fetched = keys, now
 		}

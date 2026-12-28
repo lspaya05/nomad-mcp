@@ -110,6 +110,20 @@ func fakeGo(scenario string) int {
 		ev("output", "x/a", "", "signal: killed\n")
 		ev("fail", "x/a", "", "")
 		return 1
+	case "compiler oom":
+		fmt.Println(`{"ImportPath":"x/big","Action":"build-output","Output":"compile: signal: killed\n"}`)
+		fmt.Println(`{"ImportPath":"x/big","Action":"build-fail"}`)
+		ev("fail", "x/big", "", "")
+		return 1
+	case "killed mentioned": // a test talks about it, another package is broken
+		ev("run", "x/a", "TestProc", "")
+		ev("output", "x/a", "TestProc", "    a_test.go:9: helper: signal: killed\n")
+		ev("pass", "x/a", "TestProc", "")
+		ev("pass", "x/a", "", "")
+		fmt.Println(`{"ImportPath":"x/broken","Action":"build-output","Output":"broken/a.go:3: undefined: y\n"}`)
+		fmt.Println(`{"ImportPath":"x/broken","Action":"build-fail"}`)
+		fmt.Println(`{"Action":"fail","Package":"x/broken","FailedBuild":"x/broken"}`)
+		return 1
 	case "tool":
 		fmt.Fprintln(os.Stderr, "go: downloading example.com/dep v1.0.0")
 		fmt.Fprintln(os.Stderr, "go: go.mod requires go >= 9.9")

@@ -1,5 +1,8 @@
 # The Go test template. Register one job per profile; the hub dispatches them.
 #
+# Tested code has ordinary network access from the worker, tailnet included.
+# Per-client credentials are what protects other services from it.
+#
 #   nomad job run -var profile=small -var image=REGISTRY/NAME@sha256:DIGEST jobs/go.nomad.hcl
 #   nomad job run -var profile=large -var image=REGISTRY/NAME@sha256:DIGEST jobs/go.nomad.hcl
 
@@ -41,7 +44,9 @@ job "go" {
     # which leaves time to download and upload.
     max_run_duration = "45m"
 
-    # A run is tested once. The hub reports infra_error instead of retrying.
+    # A failed run is not tried again. The hub reports infra_error. Nomad can
+    # still replace a lost allocation whatever is set here, so the hub accepts
+    # only the first allocation of a run and stops a lost child.
     restart {
       attempts = 0
       mode     = "fail"
@@ -52,7 +57,7 @@ job "go" {
       unlimited = false
     }
 
-    # An unreachable worker keeps its run, and nothing replaces it.
+    # A running allocation on an unreachable worker is not replaced for 720h.
     disconnect {
       replace    = false
       lost_after = "720h"

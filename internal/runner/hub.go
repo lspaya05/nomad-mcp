@@ -15,31 +15,74 @@ import (
 	"github.com/lspaya05/nomad-mcp/internal/contract"
 )
 
+// phase bounds one part of the exchange with the hub.
+type phase struct {
+	// waits is how long retries may wait in total, and limit ends the phase
+	// however long the requests themselves hang.
+	waits, limit time.Duration
+}
+
+var (
+	downloadPhase = phase{2 * time.Minute, 3 * time.Minute}
+	artifactPhase = phase{time.Minute, 2 * time.Minute} // both artifacts together
+	resultPhase   = phase{3 * time.Minute, 4 * time.Minute}
+)
+
+// TransferBudget is the longest the runner spends talking to the hub. The job's
+// maximum run time must cover it besides the test timeout.
+var TransferBudget = downloadPhase.limit + artifactPhase.limit + resultPhase.limit
+
 const (
-	attempts       = 4
-	attemptTimeout = 5 * time.Minute
+	maxWait        = 30 * time.Second
+	attemptTimeout = 2 * time.Minute
+	// unauthorizedAttempts is for a download: a token read while Nomad rewrites
+	// it passes soon, and any other 401 is a refusal.
+	unauthorizedAttempts = 4
 )
 
 var errRunFinished = errors.New("the run already finished")
 
-// do sends one request, retrying network errors and server errors a bounded
-// number of times. handle consumes a 2xx body and may run once per attempt.
-func (r *run) do(ctx context.Context, method, path, contentType string, body []byte, handle func(io.Reader) error) error {
-	var err error
-	for i := range attempts {
-		if i > 0 {
-			select {
-			case <-r.Clock.After(time.Second << (i - 1)):
-			case <-ctx.Done():
-				return ctx.Err()
-			}
+// answer is a response the hub gave instead of doing what was asked.
+type answer struct {
+	status int
+	code   contract.Code
+}
+
+func (a *answer) Error() string {
+	return fmt.Sprintf("hub answered %d %s", a.status, contract.OneLine(string(a.code), 64))
+}
+
+// refused says that the hub will not serve this runner, as opposed to being
+// unreachable or in trouble.
+func refused(err error) bool {
+	var a *answer
+	return errors.Is(err, errRunFinished) ||
+		(errors.As(err, &a) && a.status < 500 && a.status != http.StatusTooManyRequests)
+}
+
+// do sends one request, retrying network errors and server errors with a capped
+// backoff until the phase's waiting time is used up. ctx carries the phase's
+// limit. handle consumes a 2xx body and may run once per attempt.
+func (r *run) do(ctx context.Context, p phase, method, path, contentType string, body []byte, handle func(io.Reader) error) error {
+	wait, waited := time.Second, time.Duration(0)
+	for attempt := 1; ; attempt++ {
+		retry, err := r.once(ctx, method, path, contentType, body, handle)
+		var a *answer
+		if method == http.MethodGet && attempt >= unauthorizedAttempts &&
+			errors.As(err, &a) && a.status == http.StatusUnauthorized {
+			retry = false
 		}
-		var retry bool
-		if retry, err = r.once(ctx, method, path, contentType, body, handle); !retry {
-			break
+		if !retry || waited+wait > p.waits {
+			return err
 		}
+		select {
+		case <-r.Clock.After(wait):
+		case <-ctx.Done():
+			return err
+		}
+		waited += wait
+		wait = min(2*wait, maxWait)
 	}
-	return err
 }
 
 func (r *run) once(ctx context.Context, method, path, contentType string, body []byte, handle func(io.Reader) error) (retry bool, err error) {
@@ -80,5 +123,5 @@ func (r *run) once(ctx context.Context, method, path, contentType string, body [
 	// 401 is retried because the token file may be read while Nomad rewrites it.
 	retry = res.StatusCode >= 500 || res.StatusCode == http.StatusTooManyRequests ||
 		res.StatusCode == http.StatusUnauthorized
-	return retry, fmt.Errorf("hub answered %d %s", res.StatusCode, contract.OneLine(string(e.Error.Code), 64))
+	return retry, &answer{res.StatusCode, e.Error.Code}
 }

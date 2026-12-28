@@ -91,9 +91,10 @@ func (r *report) fail(test, message string) {
 }
 
 func (r *report) add(e event) {
-	// The kernel's memory killer shows up as this line, from a test binary or
-	// from the compiler.
-	if strings.Contains(e.Output, "signal: killed") {
+	// The kernel's memory killer shows up in the compiler's output, or as this
+	// whole line for a test binary. A test that only mentions it does not count.
+	const killed = "signal: killed"
+	if e.Output == killed+"\n" || (e.Action == "build-output" && strings.Contains(e.Output, killed)) {
 		r.oomKilled = true
 	}
 	k := testKey{e.Package, e.Test}

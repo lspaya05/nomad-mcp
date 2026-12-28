@@ -119,6 +119,9 @@ func (h *hub) serve(w http.ResponseWriter, r *http.Request) {
 	}
 	if s := h.status[key]; len(s) > 0 {
 		h.status[key] = s[1:]
+		if s[0] == http.StatusTemporaryRedirect {
+			w.Header().Set("Location", r.URL.Path+"/elsewhere")
+		}
 		w.WriteHeader(s[0])
 		if s[0] == http.StatusConflict {
 			_ = json.NewEncoder(w).Encode(contract.ErrorResponse{Error: *contract.NewError(contract.CodeRunFinished, "done")})
@@ -182,14 +185,16 @@ func TestVerdicts(t *testing.T) {
 		message string // in the first failure or the reason
 		log     string
 	}{
-		"pass":        {outcome: "passed", counts: contract.Counts{Passed: 2, Skipped: 1}, log: "go: downloading"},
-		"fail":        {outcome: "failed", counts: contract.Counts{Passed: 1, Failed: 2}, test: "x/a.TestSub/child", message: "boom <&>", log: "boom <&>"},
-		"build":       {outcome: "failed", counts: contract.Counts{Passed: 1}, test: "x/broken", message: "undefined: y", log: "undefined: y"},
-		"exit":        {outcome: "failed", counts: contract.Counts{Failed: 1}, test: "x/a.TestExit", message: "exit status 3"},
-		"setup":       {outcome: "failed", test: "x/a", message: "setup failed"},
-		"oom":         {outcome: "infra_error", counts: contract.Counts{Failed: 1}, message: "out of memory", log: "signal: killed"},
-		"tool":        {outcome: "infra_error", message: "exited 1 without a test result: go: go.mod requires go >= 9.9"},
-		"environment": {outcome: "passed", counts: contract.Counts{Passed: 1}},
+		"pass":             {outcome: "passed", counts: contract.Counts{Passed: 2, Skipped: 1}, log: "go: downloading"},
+		"fail":             {outcome: "failed", counts: contract.Counts{Passed: 1, Failed: 2}, test: "x/a.TestSub/child", message: "boom <&>", log: "boom <&>"},
+		"build":            {outcome: "failed", counts: contract.Counts{Passed: 1}, test: "x/broken", message: "undefined: y", log: "undefined: y"},
+		"exit":             {outcome: "failed", counts: contract.Counts{Failed: 1}, test: "x/a.TestExit", message: "exit status 3"},
+		"setup":            {outcome: "failed", test: "x/a", message: "setup failed"},
+		"oom":              {outcome: "infra_error", counts: contract.Counts{Failed: 1}, message: "out of memory", log: "signal: killed"},
+		"compiler oom":     {outcome: "infra_error", message: "out of memory", log: "signal: killed"},
+		"killed mentioned": {outcome: "failed", counts: contract.Counts{Passed: 1}, test: "x/broken", message: "undefined: y", log: "helper"},
+		"tool":             {outcome: "infra_error", message: "exited 1 without a test result: go: go.mod requires go >= 9.9"},
+		"environment":      {outcome: "passed", counts: contract.Counts{Passed: 1}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -235,8 +240,11 @@ func TestSnapshotProblemsAreInfraErrors(t *testing.T) {
 		reason string
 	}{
 		"wrong digest": {func(h *hub, c *Config) { c.Digest = strings.Repeat("0", 64) }, "does not match its digest"},
-		"not found":    {func(h *hub, c *Config) { h.status["snapshot"] = []int{404} }, "download snapshot"},
-		"go missing":   {func(h *hub, c *Config) { c.Go = filepath.Join(c.TempDir, "no-go") }, "go did not start"},
+		"hub in trouble": {func(h *hub, c *Config) {
+			h.status["snapshot"] = slices.Repeat([]int{500}, 20)
+			c.Clock = instantClock{}
+		}, "download snapshot"},
+		"go missing": {func(h *hub, c *Config) { c.Go = filepath.Join(c.TempDir, "no-go") }, "go did not start"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -319,56 +327,127 @@ func TestStopSignalUploadsNothing(t *testing.T) {
 	awaitKilled(t, h)
 }
 
+// instantClock serves retry waits at once and never ends the tests' timeout.
+type instantClock struct{}
+
+func (instantClock) Now() time.Time { return time.Time{} }
+
+func (instantClock) After(d time.Duration) <-chan time.Time {
+	ch := make(chan time.Time, 1)
+	if d <= maxWait {
+		ch <- time.Time{}
+	}
+	return ch
+}
+
+// waitClock records the retry waits it serves.
+type waitClock struct {
+	instantClock
+	mu    sync.Mutex
+	waits []time.Duration
+}
+
+func (c *waitClock) After(d time.Duration) <-chan time.Time {
+	if d <= maxWait {
+		c.mu.Lock()
+		c.waits = append(c.waits, d)
+		c.mu.Unlock()
+	}
+	return c.instantClock.After(d)
+}
+
 func TestUploadRetries(t *testing.T) {
 	t.Parallel()
+	always := func(status int) []int { return slices.Repeat([]int{status}, 100) }
+	count := func(requests []string, key string) (n int) {
+		for _, r := range requests {
+			if r == key {
+				n++
+			}
+		}
+		return n
+	}
 	for name, c := range map[string]struct {
-		status  map[string][]int
-		retries int // waits the clock must serve
-		want    []string
-		ok      bool
+		status map[string][]int
+		key    string // whose requests are counted
+		sent   int
+		ok     bool
 	}{
-		"server errors are retried": {
-			map[string][]int{"result": {500, 503}}, 2,
-			[]string{"snapshot", "log", "junit", "result", "result", "result"}, true},
-		"retries are bounded": {
-			map[string][]int{"result": {500, 500, 500, 500, 500}}, 3,
-			[]string{"snapshot", "log", "junit", "result", "result", "result", "result"}, false},
-		"a lost log does not withhold the verdict": {
-			map[string][]int{"log": {413}}, 0,
-			[]string{"snapshot", "log", "junit", "result"}, true},
-		"a finished run gets nothing more": {
-			map[string][]int{"log": {409}}, 0,
-			[]string{"snapshot", "log"}, false},
-		"a download is retried": {
-			map[string][]int{"snapshot": {502}}, 1,
-			[]string{"snapshot", "snapshot", "log", "junit", "result"}, true},
+		"server errors are retried":      {map[string][]int{"result": {500, 503}}, "result", 3, true},
+		"a hub restart is outlasted":     {map[string][]int{"result": slices.Repeat([]int{503}, 8)}, "result", 9, true},
+		"an expired token is waited out": {map[string][]int{"result": slices.Repeat([]int{401}, 8)}, "result", 9, true},
+		// 1+2+4+8+16 seconds and then four waits of 30 fit in three minutes.
+		"retries are bounded":                      {map[string][]int{"result": always(500)}, "result", 10, false},
+		"artifacts give up sooner":                 {map[string][]int{"log": always(500)}, "log", 6, true},
+		"a lost log does not withhold the verdict": {map[string][]int{"log": {413}}, "result", 1, true},
+		"a finished run gets nothing more":         {map[string][]int{"log": {409}}, "result", 0, false},
+		"a download is retried":                    {map[string][]int{"snapshot": {502}}, "snapshot", 2, true},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			h := newHub(t, archive(t, goodSnapshot...))
 			h.status = c.status
 			cfg := config(t, h, "pass")
-			clock := cfg.Clock.(*fakes.Clock)
-			done := make(chan error, 1)
-			go func() { done <- Run(t.Context(), cfg) }()
-			for i := range c.retries {
-				// The test timeout stays pending once tests ran, beside the retry.
-				waiters := 2
-				if name == "a download is retried" {
-					waiters = 1
-				}
-				if err := clock.AwaitWaiters(t.Context(), waiters); err != nil {
-					t.Fatal(err)
-				}
-				clock.Advance(time.Second << i)
-			}
-			if err := <-done; (err == nil) != c.ok {
+			clock := &waitClock{}
+			cfg.Clock = clock
+			if err := Run(t.Context(), cfg); (err == nil) != c.ok {
 				t.Errorf("Run: %v", err)
 			}
-			if !slices.Equal(h.seen(), c.want) {
-				t.Errorf("requests %v, want %v", h.seen(), c.want)
+			if got := count(h.seen(), c.key); got != c.sent {
+				t.Errorf("%d %s requests, want %d; waits %v", got, c.key, c.sent, clock.waits)
+			}
+			if slices.ContainsFunc(clock.waits, func(d time.Duration) bool { return d > maxWait }) {
+				t.Errorf("waits %v", clock.waits)
 			}
 		})
+	}
+}
+
+// A replacement allocation is refused the snapshot. It must neither test nor
+// report, and must not linger.
+func TestRefusedDownloadIsFinal(t *testing.T) {
+	t.Parallel()
+	for name, c := range map[string]struct {
+		status []int
+		sent   int
+	}{
+		"not found":    {[]int{404}, 1},
+		"forbidden":    {[]int{403}, 1},
+		"finished":     {[]int{409}, 1},
+		"redirected":   {[]int{307}, 1},
+		"unauthorized": {slices.Repeat([]int{401}, 20), unauthorizedAttempts},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			h := newHub(t, archive(t, goodSnapshot...))
+			h.status["snapshot"] = c.status
+			cfg := config(t, h, "pass")
+			cfg.Clock = instantClock{}
+			if err := Run(t.Context(), cfg); err == nil {
+				t.Error("a refused run reported success")
+			}
+			if want := slices.Repeat([]string{"snapshot"}, c.sent); !slices.Equal(h.seen(), want) {
+				t.Errorf("requests %v, want %v", h.seen(), want)
+			}
+			select {
+			case <-h.started:
+				t.Error("tests ran")
+			default:
+			}
+		})
+	}
+}
+
+// The token must not go wherever a redirect points.
+func TestRedirectsAreNotFollowed(t *testing.T) {
+	t.Parallel()
+	h := newHub(t, archive(t, goodSnapshot...))
+	h.status["result"] = []int{307}
+	if err := Run(t.Context(), config(t, h, "pass")); err == nil {
+		t.Error("a redirected result counted as delivered")
+	}
+	if want := []string{"snapshot", "log", "junit", "result"}; !slices.Equal(h.seen(), want) {
+		t.Errorf("requests %v, want %v", h.seen(), want)
 	}
 }
 

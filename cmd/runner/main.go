@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"time"
 
@@ -39,24 +40,38 @@ func main() {
 }
 
 func run() error {
-	timeout := defaultTimeout
-	if s := os.Getenv(envTimeout); s != "" {
-		d, err := time.ParseDuration(s)
-		if err != nil {
-			return fmt.Errorf("%s: %w", envTimeout, err)
-		}
-		timeout = d
+	cfg, err := config(os.Environ())
+	if err != nil {
+		return err
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	return runner.Run(ctx, runner.Config{
-		HubURL:    os.Getenv(envHubURL),
-		RunID:     os.Getenv(envRunID),
-		Digest:    os.Getenv(envDigest),
-		TokenFile: filepath.Join(os.Getenv(envSecrets), tokenFile),
+	return runner.Run(ctx, cfg)
+}
+
+// config maps what Nomad puts in the environment to the runner's settings.
+func config(environ []string) (runner.Config, error) {
+	env := map[string]string{}
+	for _, kv := range environ {
+		k, v, _ := strings.Cut(kv, "=")
+		env[k] = v
+	}
+	timeout := defaultTimeout
+	if s := env[envTimeout]; s != "" {
+		d, err := time.ParseDuration(s)
+		if err != nil {
+			return runner.Config{}, fmt.Errorf("%s: %w", envTimeout, err)
+		}
+		timeout = d
+	}
+	return runner.Config{
+		HubURL:    env[envHubURL],
+		RunID:     env[envRunID],
+		Digest:    env[envDigest],
+		TokenFile: filepath.Join(env[envSecrets], tokenFile),
 		Timeout:   timeout,
 		Go:        "go",
-		Env:       os.Environ(),
+		Env:       environ,
 		Clock:     clock.System{},
-	})
+	}, nil
 }

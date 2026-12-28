@@ -9,6 +9,9 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/lspaya05/nomad-mcp/internal/runner"
 )
 
 // squeeze drops comments and alignment, so that formatting does not matter.
@@ -48,6 +51,30 @@ func TestGoTemplate(t *testing.T) {
 		if strings.Contains(job, banned) {
 			t.Errorf("the job must not use %s", banned)
 		}
+	}
+}
+
+// The runner must be done before Nomad kills the run, with time to spare for
+// the image pull and unpacking.
+func TestRunTimeCoversTheRunner(t *testing.T) {
+	t.Parallel()
+	job := squeeze(t, "go.nomad.hcl")
+	find := func(pattern string) time.Duration {
+		t.Helper()
+		m := regexp.MustCompile(pattern).FindStringSubmatch(job)
+		if m == nil {
+			t.Fatalf("no %s", pattern)
+		}
+		d, err := time.ParseDuration(m[1])
+		if err != nil {
+			t.Fatal(err)
+		}
+		return d
+	}
+	run := find(`max_run_duration = "([^"]+)"`)
+	test := find(`PANE_CLUSTER_TEST_TIMEOUT = "([^"]+)"`)
+	if spare := run - test - runner.TransferBudget; spare < 5*time.Minute {
+		t.Errorf("%s leaves %s beside the tests and the transfers", run, spare)
 	}
 }
 

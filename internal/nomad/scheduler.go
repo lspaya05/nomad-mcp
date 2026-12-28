@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/hashicorp/nomad/api"
 
@@ -26,6 +27,9 @@ const (
 	metaHubURL = "hub_url"
 
 	listPageSize = 100
+
+	// confirmWait is how long Nomad may take to show a child it just named.
+	confirmWait = 2 * time.Second
 )
 
 // Config connects to the Nomad servers.
@@ -81,6 +85,9 @@ func (s *Scheduler) Dispatch(ctx context.Context, d hub.Dispatch) (string, error
 	}, nil, "", opts)
 	switch {
 	case err == nil && res.DispatchedJobID != "":
+		if err := s.confirm(ctx, res.DispatchedJobID, res.JobCreateIndex); err != nil {
+			return "", err
+		}
 		return res.DispatchedJobID, nil
 	case err == nil:
 		return "", errors.New("nomad: dispatch answered without a job ID")
@@ -97,6 +104,24 @@ func (s *Scheduler) Dispatch(ctx context.Context, d hub.Dispatch) (string, error
 	default:
 		return "", fmt.Errorf("nomad: dispatch refused (%w), and no way to look for a child: %w", err, findErr)
 	}
+}
+
+// confirm reads back a child that a dispatch named. Nomad 2.1.1 checks the
+// idempotency token before it commits, and drops the second of two concurrent
+// jobs without saying so, so the answer can name a child that was never stored.
+//
+// The read waits for the state to reach the dispatch's index, so that a server
+// that lags does not answer with what it had before. A child still missing is an
+// unknown outcome: the run may have another child, which FindChild finds.
+func (s *Scheduler) confirm(ctx context.Context, id string, index uint64) error {
+	q := query(ctx)
+	if index > 0 {
+		q.WaitIndex, q.WaitTime = index-1, confirmWait
+	}
+	if _, _, err := s.client.Jobs().Info(id, q); err != nil {
+		return fmt.Errorf("nomad: dispatch named a child that could not be read back: %w", err)
+	}
+	return nil
 }
 
 // refusals are the errors Nomad 2.1.1 returns before it writes a child job.
@@ -171,7 +196,9 @@ func (s *Scheduler) job(ctx context.Context, id string) (*api.Job, error) {
 }
 
 // Stop deregisters the child without purging it, so that its outcome stays
-// readable.
+// readable. That lasts only until Nomad collects the dead job (by default after
+// some hours), even if its worker is unreachable and the container still runs:
+// ErrChildNotFound after ChildDisconnected does not confirm an exit.
 func (s *Scheduler) Stop(ctx context.Context, childJobID string) error {
 	// Nomad accepts the deregistration of a job it does not have.
 	if _, err := s.job(ctx, childJobID); err != nil {

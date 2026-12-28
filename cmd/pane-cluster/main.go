@@ -139,6 +139,14 @@ func serve(ctx context.Context, args []string, stderr io.Writer) error {
 		return err
 	}
 	server := &bridge.Server{Hub: hub, Snapshots: bridge.NewSnapshotBuilder(root), Log: slog.New(slog.NewTextHandler(stderr, nil))}
+	ctx, cancel := context.WithCancel(ctx)
+	if sessionID, ok := scope.Lead(); ok {
+		server.Spawn = spawner(ctx, hub, sessionID, root, server.Log)
+		if server.Spawn != nil {
+			defer server.Spawn.Wait()
+		}
+	}
+	defer cancel() // before the wait above
 	return server.MCP(ctx).Run(ctx, &mcp.StdioTransport{})
 }
 

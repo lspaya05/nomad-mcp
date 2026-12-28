@@ -35,8 +35,12 @@ type SubmitRequest struct {
 // each preceded by its length as a big-endian uint64. Add new inputs at the end
 // and change the label.
 func (r SubmitRequest) InputHash() string {
+	return hashFields("pane-cluster/run/v1", r.RequestID, r.Template, r.Profile, r.SnapshotDigest)
+}
+
+func hashFields(fields ...string) string {
 	h := sha256.New()
-	for _, f := range []string{"pane-cluster/run/v1", r.RequestID, r.Template, r.Profile, r.SnapshotDigest} {
+	for _, f := range fields {
 		var n [8]byte
 		binary.BigEndian.PutUint64(n[:], uint64(len(f)))
 		h.Write(n[:])
@@ -74,6 +78,8 @@ type StatusResponse struct {
 	Reason string `json:"reason,omitempty"`
 	// ElapsedMS runs from creation until now, or until the run ended.
 	ElapsedMS int64 `json:"elapsed_ms"`
+	// Spawn is set for a spawn run only.
+	Spawn *SpawnInfo `json:"spawn,omitempty"`
 }
 
 // ResultRequest asks for the outcome, or for more text at a cursor.
@@ -96,6 +102,8 @@ type ResultResponse struct {
 	// Page is the text at the requested cursor. Without a cursor it is the start
 	// of the first failure's message, or nil when there is no failure.
 	Page *Page `json:"page,omitempty"`
+	// Spawn is set for a spawn run, which has no test result.
+	Spawn *SpawnInfo `json:"spawn,omitempty"`
 }
 
 // CancelRequest asks to stop a run. Canceling a terminal run changes nothing.

@@ -44,3 +44,6 @@ var FirstMigration = migrations[0]
 func (s *Store) CopyAside(ctx context.Context, path string, version int) error {
 	return s.copyAside(ctx, path, version)
 }
+
+// MainMigrations is the schema of the hub before spawn.
+var MainMigrations = migrations[:4]

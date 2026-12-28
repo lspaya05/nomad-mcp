@@ -40,6 +40,10 @@ func (h *Hub) Handler() http.Handler {
 		contract.RouteStatus:          h.scoped(h.status),
 		contract.RouteResult:          h.scoped(h.result),
 		contract.RouteCancel:          h.scoped(h.cancel),
+		contract.RouteSpawnOffer:      h.scoped(h.spawnOffer),
+		contract.RouteSubmitSpawn:     h.scoped(h.submitSpawn),
+		contract.RouteClaim:           h.scoped(h.claimSpawn),
+		contract.RouteUpdate:          h.scoped(h.updateSpawn),
 		contract.RouteUploadSnapshot:  h.client(h.uploadSnapshot),
 		contract.RoutePin:             h.client(h.clientPin),
 		contract.RouteRunnerSnapshot:  h.runnerSnapshot,
@@ -188,8 +192,8 @@ func (h *Hub) insert(ctx context.Context, who contract.Identity, req contract.Su
 		if !slices.Contains(h.policy.Templates, req.Template) {
 			return contract.NewError(contract.CodePolicyDenied, "template is not allowed")
 		}
-		if !slices.Contains(h.policy.Profiles, req.Profile) {
-			return contract.NewError(contract.CodePolicyDenied, "profile is not allowed")
+		if err := h.allowProfile(req.Profile); err != nil {
+			return err
 		}
 		// The client may have been revoked after it authenticated.
 		var revoked bool
@@ -212,10 +216,10 @@ func (h *Hub) insert(ctx context.Context, who contract.Identity, req contract.Su
 		var pending, mine, mineActive int
 		if err := tx.QueryRowContext(ctx, `SELECT
 				COUNT(*) FILTER (WHERE state = ?1),
-				COUNT(*) FILTER (WHERE state = ?1 AND client_id = ?2),
-				COUNT(*) FILTER (WHERE state IN (?3, ?4, ?5, ?6) AND client_id = ?2)
+				COUNT(*) FILTER (WHERE state = ?1 AND client_id = ?2 AND template <> ?7),
+				COUNT(*) FILTER (WHERE state IN (?3, ?4, ?5, ?6) AND client_id = ?2 AND template <> ?7)
 			FROM runs`, contract.StatePending, who.ClientID,
-			contract.StateDispatching, contract.StateQueued, contract.StateRunning, contract.StateCanceling,
+			contract.StateDispatching, contract.StateQueued, contract.StateRunning, contract.StateCanceling, contract.ReserveTemplate,
 		).Scan(&pending, &mine, &mineActive); err != nil {
 			return err
 		}
@@ -279,7 +283,13 @@ func (h *Hub) status(r *http.Request, who contract.Identity) (any, error) {
 	if row.State.Terminal() {
 		end = row.FinishedAt
 	}
-	return contract.StatusResponse{RunID: row.ID, State: row.State, Reason: row.Reason, ElapsedMS: end - row.CreatedAt}, nil
+	resp := contract.StatusResponse{RunID: row.ID, State: row.State, Reason: row.Reason, ElapsedMS: end - row.CreatedAt}
+	if isSpawn(&row) {
+		if err := h.spawnStatus(r.Context(), row, &resp); err != nil {
+			return nil, err
+		}
+	}
+	return resp, nil
 }
 
 func (h *Hub) result(r *http.Request, who contract.Identity) (any, error) {
@@ -292,6 +302,15 @@ func (h *Hub) result(r *http.Request, who contract.Identity) (any, error) {
 		return nil, err
 	}
 	resp := contract.ResultResponse{RunID: row.ID, State: row.State}
+	if isSpawn(&row) {
+		var status contract.StatusResponse
+		status.Reason = row.Reason
+		if err := h.spawnStatus(r.Context(), row, &status); err != nil {
+			return nil, err
+		}
+		resp.Reason, resp.Spawn = status.Reason, status.Spawn
+		return resp, nil
+	}
 	if !row.State.Terminal() {
 		return resp, nil
 	}

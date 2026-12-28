@@ -79,6 +79,12 @@ type createItem struct {
 	} `json:"error"`
 }
 
+type paneReport struct {
+	PanelID string `json:"panelId"`
+	State   string `json:"state"`
+	Summary string `json:"summary"`
+}
+
 type overviewPane struct {
 	PaneID  string `json:"paneId"`
 	Missing bool   `json:"missing"`
@@ -86,10 +92,11 @@ type overviewPane struct {
 		Label string `json:"label"`
 		State string `json:"state"`
 	} `json:"machine"`
-	Report *struct {
-		State   string `json:"state"`
-		Summary string `json:"summary"`
-	} `json:"report"`
+	Report *paneReport `json:"report"`
+	Panels []struct {
+		PanelID string      `json:"panelId"`
+		Report  *paneReport `json:"report"`
+	} `json:"panels"`
 }
 
 type prover struct {
@@ -226,12 +233,20 @@ func (p *prover) base(ctx context.Context) (string, error) {
 		if err != nil || code == 0 {
 			return p.Revision, err
 		}
+		if p.Branch == "" {
+			return "", fmt.Errorf("%s lacks the revision, and no branch on origin points at it: push it first", p.Machine)
+		}
 		return "origin/" + p.Branch, nil
 	}
 	return "", fmt.Errorf("%s has no saved repository %q", p.Machine, p.Repo)
 }
 
-var errSetupRunning = errors.New("setup is still running, so the agent has no tab yet; run again once it does")
+var (
+	errSetupRunning = errors.New("setup is still running, so the agent has no tab yet; run again once it does")
+	errNoTab        = errors.New("the agent that Pane started has no tab: it was closed, or Pane restarted before it started")
+	errSeveralTabs  = errors.New("several tabs could be the agent that Pane started; none is touched")
+	errNoAgent      = errors.New("Pane never started the agent")
+)
 
 func (i createItem) pending() bool {
 	return i.OK && i.PaneID != "" && i.PanelID == "" && i.AgentTab == "pending"
@@ -256,15 +271,10 @@ func (p *prover) paneFor(ctx context.Context, name string) (createItem, error) {
 	if err := saveRecord(file, record, os.O_EXCL); err != nil {
 		return createItem{}, fmt.Errorf("record the launch: %w", err)
 	}
-	var out struct {
-		Items []createItem `json:"items"`
-	}
-	err = p.call(ctx, "create", &out, p.remote("panes", "create", "--repo", p.Repo, "--name", name,
-		"--base-branch", base, "--agent", p.Agent, "--wait-ready", "--source", "agent", "--yes", "--json")...)
-	if err != nil || len(out.Items) != 1 {
+	item, err := p.create(ctx, name, base)
+	if err != nil {
 		return createItem{}, errors.Join(fmt.Errorf("the launch of %q is uncertain; run again to look for it", name), err)
 	}
-	item := out.Items[0]
 	p.paneID, p.panelID = item.PaneID, item.PanelID
 	record.Item = &item
 	if err := saveRecord(file, record, os.O_TRUNC); err != nil {
@@ -281,6 +291,22 @@ func (p *prover) paneFor(ctx context.Context, name string) (createItem, error) {
 		return item, fmt.Errorf("creating %q did not succeed: %s", name, reason)
 	}
 	return item, nil
+}
+
+// create makes a Pane without a task.
+func (p *prover) create(ctx context.Context, name, base string) (createItem, error) {
+	var out struct {
+		Items []createItem `json:"items"`
+	}
+	err := p.call(ctx, "create", &out, p.remote("panes", "create", "--repo", p.Repo, "--name", name,
+		"--base-branch", base, "--agent", p.Agent, "--wait-ready", "--source", "agent", "--yes", "--json")...)
+	if err == nil && len(out.Items) != 1 {
+		err = errors.New("the create result does not name one pane")
+	}
+	if err != nil {
+		return createItem{}, err
+	}
+	return out.Items[0], nil
 }
 
 func saveRecord(file string, record launchRecord, flag int) error {
@@ -360,12 +386,19 @@ func (p *prover) find(ctx context.Context, name, file string, data []byte) (crea
 	return *item, nil
 }
 
-// agentPanel finds the tab that Pane opened after setup.
+// agentPanel finds the tab that Pane opened after setup, for a create answer
+// that did not name it. Someone else may have opened a tab running the same
+// agent, so only a tab marked as opened by an agent counts, as Pane marks the
+// one it starts for a create with "--source agent", and only if just one does.
 func (p *prover) agentPanel(ctx context.Context) (string, error) {
 	var out struct {
 		Panels []struct {
 			PanelID   string `json:"panelId"`
 			AgentType string `json:"agentType"`
+			OpenedBy  *struct {
+				Source  string `json:"source"`
+				PanelID string `json:"panelId"`
+			} `json:"openedBy"`
 		} `json:"panels"`
 		AgentTab       string `json:"agentTab"`
 		AgentTabReason string `json:"agentTabReason"`
@@ -373,15 +406,31 @@ func (p *prover) agentPanel(ctx context.Context) (string, error) {
 	if err := p.call(ctx, "panels", &out, p.remote("panels", "list", "--pane", p.paneID, "--json")...); err != nil {
 		return "", err
 	}
-	if out.AgentTab == "failed" {
-		return "", fmt.Errorf("Pane never started the agent: %s", out.AgentTabReason)
+	switch out.AgentTab {
+	case "failed":
+		return "", fmt.Errorf("%w: %s", errNoAgent, out.AgentTabReason)
+	case "pending":
+		return "", errSetupRunning
 	}
+	here := map[string]bool{}
 	for _, panel := range out.Panels {
-		if panel.AgentType == p.Agent && panel.PanelID != "" {
-			return panel.PanelID, nil
+		here[panel.PanelID] = true
+	}
+	var found []string
+	for _, panel := range out.Panels {
+		// An agent in this Pane opened its own tabs, not the one Pane started.
+		by := panel.OpenedBy
+		if panel.AgentType == p.Agent && panel.PanelID != "" && by != nil && by.Source == "agent" && !here[by.PanelID] {
+			found = append(found, panel.PanelID)
 		}
 	}
-	return "", errSetupRunning
+	switch len(found) {
+	case 0:
+		return "", errNoTab
+	case 1:
+		return found[0], nil
+	}
+	return "", errSeveralTabs
 }
 
 type listedPane struct {
@@ -434,32 +483,60 @@ func typedName(name string) string {
 	return spaces.ReplaceAllString(name, "-")
 }
 
+// mismatch is a check that failed on what Pane answered, so that asking again
+// would not help. Any other error of verify may pass later.
+type mismatch struct{ error }
+
+func mismatchf(format string, args ...any) error { return mismatch{fmt.Errorf(format, args...)} }
+
 // verify returns the worktree path once readiness, ownership and HEAD all hold.
 func (p *prover) verify(ctx context.Context, item createItem) (string, error) {
 	if item.Readiness == nil || !item.Readiness.OK {
 		return "", errors.New("the agent is not ready")
 	}
+	if err := p.associated(item); err != nil {
+		return "", err
+	}
+	return p.owned(ctx)
+}
+
+// associated checks the association that the create answer reports.
+func (p *prover) associated(item createItem) error {
 	switch a := item.Association; {
 	case a == nil:
-		return "", errors.New("the create result has no association")
+		return mismatchf("the create result has no association")
 	case !a.OK || a.Code != "":
-		return "", fmt.Errorf("association failed: %s %s", a.Code, a.Error)
+		return mismatchf("association failed: %s %s", a.Code, a.Error)
 	case a.SessionID != p.SessionID:
-		return "", fmt.Errorf("associated with Session %q, not this one", a.SessionID)
+		return mismatchf("associated with Session %q, not this one", a.SessionID)
 	case typedName(a.Machine) != typedName(p.Machine):
-		return "", fmt.Errorf("associated from machine %q, not %q", a.Machine, p.Machine)
+		return mismatchf("associated from machine %q, not %q", a.Machine, p.Machine)
 	}
+	return nil
+}
+
+// member checks that this Session's overview shows the Pane, once, online on the
+// machine.
+func (p *prover) member(ctx context.Context) error {
 
 	mine, err := p.overview(ctx)
 	if err != nil {
-		return "", err
+		return err
 	}
 	if len(mine) != 1 {
-		return "", fmt.Errorf("the pane appears %d times in this Session's overview, not once", len(mine))
+		return fmt.Errorf("the pane appears %d times in this Session's overview, not once", len(mine))
 	}
 	m := mine[0].Machine
 	if mine[0].Missing || m == nil || typedName(m.Label) != typedName(p.Machine) || m.State != "online" {
-		return "", fmt.Errorf("the overview does not show the pane online on %q", p.Machine)
+		return fmt.Errorf("the overview does not show the pane online on %q", p.Machine)
+	}
+	return nil
+}
+
+// owned returns the worktree path once membership and HEAD hold.
+func (p *prover) owned(ctx context.Context) (string, error) {
+	if err := p.member(ctx); err != nil {
+		return "", err
 	}
 
 	panes, err := p.panes(ctx, "worktree")
@@ -481,7 +558,7 @@ func (p *prover) verify(ctx context.Context, item createItem) (string, error) {
 		return "", err
 	}
 	if code != 0 || head != p.Revision {
-		return "", fmt.Errorf("worktree HEAD is %q, not %s", head, p.Revision)
+		return "", mismatchf("worktree HEAD is %q, not %s", head, p.Revision)
 	}
 	return worktree, nil
 }

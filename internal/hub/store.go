@@ -62,6 +62,32 @@ var migrations = []string{
 	hostsMigration,
 	joinMigration,
 	certsMigration,
+	`CREATE TABLE spawns (
+		run_id         TEXT PRIMARY KEY REFERENCES runs(id),
+		agent          TEXT NOT NULL,
+		repo           TEXT NOT NULL,
+		revision       TEXT NOT NULL,
+		task           TEXT NOT NULL,
+		step           TEXT NOT NULL DEFAULT '',
+		holder         TEXT NOT NULL DEFAULT '',
+		node_id        TEXT NOT NULL DEFAULT '',
+		machine        TEXT NOT NULL DEFAULT '',
+		pane_id        TEXT NOT NULL DEFAULT '',
+		panel_id       TEXT NOT NULL DEFAULT '',
+		beat_at        INTEGER NOT NULL DEFAULT 0,
+		ready_at       INTEGER NOT NULL DEFAULT 0,
+		step_at        INTEGER NOT NULL DEFAULT 0,
+		quarantined_at INTEGER NOT NULL DEFAULT 0,
+		lost           INTEGER NOT NULL DEFAULT 0,
+		quarantine     INTEGER NOT NULL DEFAULT 0,
+		abort_reason   TEXT NOT NULL DEFAULT ''
+	);
+	-- A run that ends loses its task in the same write, however it ends.
+	CREATE TRIGGER forget_spawn_task AFTER UPDATE OF state ON runs
+	WHEN NEW.state IN ('passed', 'failed', 'infra_error', 'canceled')
+	BEGIN
+		UPDATE spawns SET task = '' WHERE run_id = NEW.id;
+	END;`,
 }
 
 // errStale means the run left the expected state before the write.
@@ -94,7 +120,7 @@ func OpenStore(ctx context.Context, dir string) (*Store, error) {
 		return nil, err
 	}
 	db, err := sql.Open("sqlite", path+"?_txlock=immediate"+
-		"&_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=foreign_keys(1)&_pragma=synchronous(FULL)")
+		"&_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=foreign_keys(1)&_pragma=synchronous(FULL)&_pragma=secure_delete(1)")
 	if err != nil {
 		return nil, err
 	}
@@ -239,16 +265,20 @@ func oneRow(res sql.Result, err error) error {
 }
 
 // claim moves a pending run to dispatching if its client has a free slot and no
-// older run is waiting. One statement, so two claims cannot take the same slot.
+// older run is waiting. Spawn runs and test runs have their own slots and queue.
+// One statement, so two claims cannot take the same slot.
 func (s *Store) claim(ctx context.Context, r *run, now time.Time, limit int) (bool, error) {
 	ms := now.UnixMilli()
 	err := oneRow(s.db.ExecContext(ctx, `UPDATE runs SET state = ?, reason = '', dispatched_at = ?, last_dispatch_at = ?
 		WHERE id = ? AND state = ?
-		AND (SELECT COUNT(*) FROM runs a WHERE a.client_id = runs.client_id AND a.state IN (?, ?, ?, ?)) < ?
-		AND NOT EXISTS (SELECT 1 FROM runs p WHERE p.client_id = runs.client_id AND p.state = ? AND p.seq < runs.seq)`,
+		AND (SELECT COUNT(*) FROM runs a WHERE a.client_id = runs.client_id AND a.state IN (?, ?, ?, ?)
+			AND (a.template = ?) = (runs.template = ?)) < ?
+		AND NOT EXISTS (SELECT 1 FROM runs p WHERE p.client_id = runs.client_id AND p.state = ? AND p.seq < runs.seq
+			AND (p.template = ?) = (runs.template = ?))`,
 		contract.StateDispatching, ms, ms, r.ID, contract.StatePending,
-		contract.StateDispatching, contract.StateQueued, contract.StateRunning, contract.StateCanceling, limit,
-		contract.StatePending))
+		contract.StateDispatching, contract.StateQueued, contract.StateRunning, contract.StateCanceling,
+		contract.ReserveTemplate, contract.ReserveTemplate, limit,
+		contract.StatePending, contract.ReserveTemplate, contract.ReserveTemplate))
 	if errors.Is(err, errStale) {
 		return false, nil
 	}

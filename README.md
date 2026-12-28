@@ -2,13 +2,14 @@
 
 Run tests from a [Pane](https://github.com/greenfield-inc/Pane) worktree on your other machines through HashiCorp Nomad, from Claude Code or Codex.
 
-**Status: not yet run on real machines.** The code is tested offline, with a fake Nomad and a fake `go` command in one process. None of the setup below has been carried out on a Pi, a worker or a tailnet. In particular, unverified: the Nomad configuration and ACL policy, the runner image build, the identity file inside the container, the container reaching the hub's tailnet name, `tailscale serve`, and both MCP clients. [docs/live-test.md](docs/live-test.md) is the checklist for finding out.
+**Status: not yet run on real machines.** The code is tested offline, with a fake Nomad and a fake `go` command in one process. No release has been published and no signing key exists, so [install and update](#install-and-update) refuse to run for now. None of the setup below has been carried out on a Pi, a worker or a tailnet. In particular, unverified: the Nomad configuration and ACL policy, the runner image build, the identity file inside the container, the container reaching the hub's tailnet name, `tailscale serve`, and both MCP clients. [docs/live-test.md](docs/live-test.md) is the checklist for finding out.
 
 ## How it works
 
 | Piece | Where | What it does |
 |---|---|---|
 | `pane-cluster bridge` | beside each agent | MCP tools `run`, `status`, `result`, `cancel`; archives the worktree |
+| `pane-cluster install`, `update` | each agent host | places [signed releases](#releases) and registers the bridge |
 | `pane-cluster-hub` | the Pi | records runs, dispatches Nomad jobs, keeps snapshots and results |
 | Nomad server | the Pi | schedules |
 | Nomad client, Docker | the Linux worker | runs the runner image |
@@ -265,6 +266,8 @@ icacls "$dir\token" /inheritance:r /grant:r "$($env:USERNAME):F"
 
 ### 10. Register the bridge
 
+Once a signed release exists, use [install](#install-and-update) instead of this step: it places the binary, stores the token and registers both clients. What follows is the manual way from source. The server name is `cluster`; this guide used to say `pane-cluster`, which `install` replaces.
+
 On each machine where an agent runs, put the binary in place.
 
 - Pi and Linux worker: `cd ~/nomad-mcp && sudo install -m 755 bin/pane-cluster /usr/local/bin/` **(root)**
@@ -273,7 +276,7 @@ On each machine where an agent runs, put the binary in place.
 Claude Code, which passes its whole environment on:
 
 ```sh
-claude mcp add --scope user pane-cluster -- /usr/local/bin/pane-cluster bridge \
+claude mcp add --scope user cluster -- /usr/local/bin/pane-cluster bridge \
   --hub https://PI_NAME.TAILNET.ts.net:8444 --credential-file "$HOME/.config/pane-cluster/token"
 ```
 
@@ -281,12 +284,131 @@ On Windows, in PowerShell (the quotes around `--` keep PowerShell from taking it
 
 ```powershell
 $dir = "$env:USERPROFILE\.config\pane-cluster"
-claude mcp add --scope user pane-cluster '--' "$dir\pane-cluster.exe" bridge --hub https://PI_NAME.TAILNET.ts.net:8444 --credential-file "$dir\token"
+claude mcp add --scope user cluster '--' "$dir\pane-cluster.exe" bridge --hub https://PI_NAME.TAILNET.ts.net:8444 --credential-file "$dir\token"
 ```
 
 Codex passes only the variables it is told to. Add [deploy/codex-config.toml](deploy/codex-config.toml) to `~/.codex/config.toml` and set the name and both paths. Keep the paths in single quotes: in double quotes a Windows path is invalid TOML, and Codex then loads none of the file. Its `env_vars` list is `PANE_ORCHESTRATION_SESSION_ID`, `PANE_SESSION_ID`, `PANE_PANEL_ID`, `PANE_SESSION_DIR`, `PANE_WORKSPACE_PATH` and `PANE_RUNPANE_BIN`.
 
 The bridge runs only inside Pane: a run belongs to the client credential plus the lead Session, or the Pane of a worker.
+
+## Install and update
+
+This needs a published release and a build that holds its public key. Neither exists yet. Everything here is tested offline only.
+
+### First install
+
+First do [step 9](#9-one-credential-per-client) on the Pi (`client add`); `install` asks for the token it prints and stores it. Download into one empty folder, from the release: `manifest.json`, `manifest.json.sig` and the `pane-cluster_OS_ARCH` file for this machine.
+
+**Check the download before running it.** The program verifies the release with its own built-in key, which says nothing about a program someone else gave you. In a clone of this repository, with the public key you keep:
+
+```sh
+go run ./cmd/release verify -dir FOLDER -public-key PUBLIC_KEY
+```
+
+Then, in that folder:
+
+```sh
+chmod +x pane-cluster_linux_amd64        # Linux
+./pane-cluster_linux_amd64 install --hub https://PI_NAME.TAILNET.ts.net:8444 --schedule
+```
+
+```powershell
+.\pane-cluster_windows_arm64.exe install --hub https://PI_NAME.TAILNET.ts.net:8444 --schedule
+```
+
+Paste the token at the prompt (or pipe it in; it is never an argument). Close Claude Code first: it rewrites its settings file while running, and `install` stops if the file changes under it.
+
+`install` does this, and running it again changes nothing:
+
+| What | Linux | Windows |
+|---|---|---|
+| versions and launcher | `~/.local/share/pane-cluster/` | `%LOCALAPPDATA%\pane-cluster\` |
+| token, readable only by you | `~/.config/pane-cluster/token` | the same under `%USERPROFILE%` |
+| `cluster` server, Claude Code | `~/.claude.json` | the same |
+| `cluster` server, Codex | `~/.codex/config.toml` | the same |
+| skill | `~/.claude/skills/pane-cluster/`, `~/.agents/skills/pane-cluster/` | the same |
+| `--schedule` | systemd user timer `pane-cluster-update` | scheduled task `pane-cluster-update` |
+
+`CLAUDE_CONFIG_DIR`, `CODEX_HOME` and `XDG_DATA_HOME` are followed. A client is registered only if it is there. In its config only the `cluster` entry changes (and an old `pane-cluster` entry that runs this bridge is replaced); the rest stays byte for byte, and the previous file is kept beside it as `*.pane-cluster.bak`. A file that cannot be parsed, or a `cluster` server that is something else, stops the install before it writes anything. Settings you add to our entry and edits to the skill survive.
+
+Then restart the agents. The launcher starts whichever version is current, so client configs never change again.
+
+With `--schedule`, the check runs hourly. On Linux a user timer runs only while you are logged in, unless you `loginctl enable-linger`, which a headless machine needs. On Windows it runs only while you are logged on, and may flash a console window.
+
+### Pinning and updating
+
+The Pi decides which version each client runs. Nothing moves until you pin:
+
+```sh
+sudo -u pane-cluster pane-cluster-hub pin set -data /var/lib/pane-cluster-hub CLIENT_NAME v0.2.0 MANIFEST_SHA256   # (root)
+sudo -u pane-cluster pane-cluster-hub hosts -data /var/lib/pane-cluster-hub                                        # (root)
+```
+
+`MANIFEST_SHA256` is what `release sign` printed (or `sha256sum manifest.json`). `hosts` lists each client with its pinned and installed version and marks it stale when they differ, when it has never called, or when a bridge with an older protocol called in the last 7 days. `pin clear` removes a pin.
+
+On the host, `pane-cluster update` (run it by the launcher's full path, which `install` prints) asks for the pin, downloads that release, checks the signature, the pinned digest, the size and hash, the platform and the protocol, runs the new program once, and switches the launcher in one rename. Running tabs keep their version, which stays on disk while they run; the previous version is kept too. A downgrade happens only if the pin says so. An offline host catches up at its next check.
+
+`pane-cluster rollback` goes back to the previous version. `update` then leaves it there until the pin names another version.
+
+`pane-cluster uninstall` removes the schedule, our config entries, the unchanged skill files, the token if `install` stored it, and the programs. A version that a tab is running stays; close the tabs and run it again. The `*.pane-cluster.bak` files stay.
+
+**Windows binaries have no Authenticode signature**, so Smart App Control or SmartScreen may block them; `install` and `update` then fail when they try the new program, and the old version stays. There is no supported way around this yet. Leave the protection on and use another machine.
+
+## Releases
+
+A release is the binaries for Linux ARM64 and x64 and Windows x64 and ARM64 (the hub: Linux only), `manifest.json` with the version, protocol, sizes and SHA-256 of each, and `manifest.json.sig`. The signature is made **offline**: the private key never reaches GitHub.
+
+### The signing key
+
+Do this once, on a machine you trust, to a file outside any repository:
+
+```sh
+go run ./cmd/release keygen -key /path/outside/the/repo/pane-cluster-signing.key
+```
+
+It prints the public key. Put that in `publicKeys` in `internal/release/release.go` through a pull request. Keep the key file on encrypted or removable storage, with a second copy somewhere safe such as your password manager. Without it you cannot release; anyone with it can sign releases.
+
+**Rotating it:** make a new key, add its public key to `publicKeys` beside the old one, and release that signed with the **old** key. Once every host runs it, sign with the new key. Remove the old public key only when no host keeps a version signed with it, two releases later, or rollback to that version is refused.
+
+**If it is stolen,** remove its public key, make a new one, and install the new release by hand on every host, checking it first as above: the installed programs still trust the old key. Until then the hub's pinned digest is what stops a forged release.
+
+### Making a release
+
+1. On GitHub: Actions → Release → Run workflow, with a version such as `v0.1.0`. It creates a **draft** with the unsigned files.
+2. Rebuild the same commit yourself and compare. The builds are reproducible, so with the same Go version the manifest is identical:
+
+```sh
+git checkout COMMIT
+GOTOOLCHAIN=go1.26.12 go run ./cmd/release build -version v0.1.0 -out dist
+gh release download v0.1.0 -p manifest.json -O - | diff - dist/manifest.json
+```
+
+If `diff` prints anything, do not sign.
+
+3. Sign your own build's manifest, which is the same bytes, and publish:
+
+```sh
+go run ./cmd/release sign -key /path/to/pane-cluster-signing.key -dir dist
+gh release upload v0.1.0 dist/manifest.json.sig
+gh release edit v0.1.0 --draft=false
+```
+
+4. [Upgrade the hub](#upgrading-the-hub), then pin hosts.
+
+## Upgrading the hub
+
+**Upgrade the hub first.** It accepts its own protocol version and the one before (a bridge that sends none counts as version 1), so older bridges keep working while you update the hosts. A client outside that range gets `PROTOCOL_UNSUPPORTED`. Before a hub upgrade that drops a protocol, `hosts` must show no host that still needs it.
+
+A new hub that changes the database first copies it to `hub.db.vN.bak` in the data directory (`N` is the old schema version). Take your own copy too, with the hub stopped:
+
+```sh
+sudo systemctl stop pane-cluster-hub                                                                  # (root)
+sudo cp -a /var/lib/pane-cluster-hub /var/lib/pane-cluster-hub.before-upgrade                         # (root)
+sudo install -m 755 pane-cluster-hub_linux_arm64 /usr/local/bin/pane-cluster-hub                      # (root)
+sudo systemctl start pane-cluster-hub                                                                 # (root)
+```
+
+An older hub refuses a newer database. To go back, stop the hub, put the old binary in place, restore that copy (or `hub.db.vN.bak` as `hub.db`, deleting `hub.db-wal` and `hub.db-shm`) and start it. Runs recorded since are lost.
 
 ## Limits
 

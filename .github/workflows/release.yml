@@ -1,0 +1,42 @@
+name: Release
+
+# Started by hand. It builds the binaries and a manifest and creates a draft.
+# The manifest is signed offline afterwards: no signing key ever reaches GitHub.
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version to build, such as v0.1.0"
+        required: true
+        type: string
+
+permissions: {}
+
+concurrency:
+  group: release-${{ inputs.version }}
+
+jobs:
+  draft:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: write # create the draft release
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: 1.26.12 # exact: a rebuild must give the same bytes
+          cache: false
+      - name: Build
+        env:
+          VERSION: ${{ inputs.version }}
+        run: go run ./cmd/release build -version "$VERSION" -out dist
+      - name: Create the draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          gh release create "$VERSION" dist/* --draft --target "$GITHUB_SHA" --title "$VERSION" \
+            --notes "Unsigned draft. Rebuild, compare manifest.json, sign it, upload manifest.json.sig, then publish. See README.md, Releases."

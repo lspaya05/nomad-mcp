@@ -1,4 +1,5 @@
-// Command pane-cluster is the MCP bridge that runs inside a Pane.
+// Command pane-cluster is the MCP bridge that runs inside a Pane. It also
+// installs and updates itself.
 package main
 
 import (
@@ -13,6 +14,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 	"syscall"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -20,6 +22,7 @@ import (
 	"github.com/lspaya05/nomad-mcp/internal/bridge"
 	"github.com/lspaya05/nomad-mcp/internal/clock"
 	"github.com/lspaya05/nomad-mcp/internal/contract"
+	"github.com/lspaya05/nomad-mcp/internal/install"
 	"github.com/lspaya05/nomad-mcp/internal/secretfile"
 	"github.com/lspaya05/nomad-mcp/internal/version"
 )
@@ -27,10 +30,17 @@ import (
 const usage = `usage:
   pane-cluster bridge --hub URL --credential-file PATH
   pane-cluster prove --machine NAME --repo NAME --agent claude|codex --revision SHA --branch NAME [--out DIR]
+  pane-cluster install --hub URL [--package DIR] [--schedule]
+  pane-cluster update
+  pane-cluster rollback
+  pane-cluster uninstall
   pane-cluster version
 `
 
 func main() {
+	if code, launched := launch(os.Args[1:], os.Stderr); launched {
+		os.Exit(code)
+	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	code := run(ctx, os.Args[1:], os.Stdout, os.Stderr)
 	stop()
@@ -47,9 +57,17 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 			cmd = serve
 		case "prove":
 			cmd = prove
+		case "install":
+			cmd = installCmd
+		case "update":
+			cmd = manage("update", (*install.Env).Update)
+		case "rollback":
+			cmd = manage("rollback", (*install.Env).Rollback)
+		case "uninstall":
+			cmd = manage("uninstall", (*install.Env).Uninstall)
 		case "version":
 			if len(args) == 1 {
-				fmt.Fprintln(stdout, "pane-cluster", version.Version)
+				fmt.Fprintf(stdout, "pane-cluster %s %s/%s\n", version.Version, runtime.GOOS, runtime.GOARCH)
 				return 0
 			}
 		}
@@ -87,6 +105,16 @@ func serve(ctx context.Context, args []string, stderr io.Writer) error {
 	if err != nil {
 		return err
 	}
+	// Keep an update from removing the version this bridge runs.
+	exe, err := os.Executable()
+	if err != nil {
+		return err
+	}
+	done, err := install.Hold(exe)
+	if err != nil {
+		return err
+	}
+	defer done()
 	token, err := secretfile.ReadToken(*credential)
 	if err != nil {
 		return err

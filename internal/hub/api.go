@@ -41,6 +41,7 @@ func (h *Hub) Handler() http.Handler {
 		contract.RouteResult:         h.scoped(h.result),
 		contract.RouteCancel:         h.scoped(h.cancel),
 		contract.RouteUploadSnapshot: h.client(h.uploadSnapshot),
+		contract.RoutePin:            h.client(h.clientPin),
 		contract.RouteRunnerSnapshot: h.runnerSnapshot,
 		contract.RouteRunnerArtifact: h.runnerArtifact,
 		contract.RouteRunnerResult:   h.runnerResult,
@@ -101,6 +102,14 @@ func (h *Hub) client(f func(http.ResponseWriter, *http.Request, string) (any, er
 		id, err := h.store.authenticate(r.Context(), token)
 		if err != nil {
 			return nil, err
+		}
+		protocol, err := contract.ParseProtocol(r.Header.Get(contract.HeaderProtocol))
+		if err != nil {
+			return nil, err
+		}
+		// Only for the report on stale hosts, so a failure does not fail the call.
+		if err := h.store.seen(r.Context(), id, protocol, h.clock.Now()); err != nil {
+			h.log.Warn("call not recorded", "client", id, "err", err)
 		}
 		return f(w, r, id)
 	}

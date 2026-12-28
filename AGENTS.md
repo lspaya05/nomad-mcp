@@ -1,0 +1,59 @@
+# Pane Cluster MCP
+
+Runs tests from a Pane worktree on other machines through Nomad. The bridge (MCP over stdio) snapshots the worktree and calls the hub. The hub records runs and dispatches them. A runner inside a container tests the snapshot and uploads the result.
+
+This repository is public. Never commit personal emails, machine names, tailnet names or credentials.
+
+## Packages
+
+| Path | Contents |
+|---|---|
+| `cmd/pane-cluster` | Bridge binary |
+| `cmd/hub` | Hub binary |
+| `internal/contract` | Wire types, run states, limits, validation, HTTP routes, reply text |
+| `internal/bridge` | MCP side; defines `HubClient`, which it consumes |
+| `internal/hub` | Server side; defines `Scheduler`, which it consumes |
+| `internal/clock` | `Clock` interface and the system clock |
+| `internal/fakes` | In-memory `Scheduler`, `HubClient` and `Clock` for tests |
+| `internal/version` | Build version and the `version` command |
+| `internal/archtest` | Tests for the dependency rules below |
+
+Planned: `internal/nomad` (implements `hub.Scheduler`), `cmd/runner`, `jobs/`, `images/`.
+
+## Dependency rules
+
+- `internal/contract` does no I/O and imports only the standard library.
+- `cmd/pane-cluster` never depends on SQLite, Nomad, `internal/hub` or `internal/nomad`.
+- `cmd/hub` never depends on `internal/bridge`.
+- Only tests import `internal/fakes`.
+- An interface lives in the package that consumes it.
+
+## Contract rules
+
+- Change states only in the `transitions` table, and decide endings with `FinalState`.
+- An accepted runner result finishes the run at once, so the runner uploads the log and JUnit first. After a stop signal it uploads no result for interrupted tests, or the canceled run would be recorded as failed. An exit without a result is `canceled` if the run was canceling, else `infra_error`. A lost allocation never confirms a cancel.
+- The hub takes the client ID from the verified credential. The scope header is only the client's claim.
+- Report a run the caller does not own with `contract.NotFound()`, the same as a missing one.
+- Snapshots belong to the client that uploaded them. Submitting a digest that this client did not upload is `SNAPSHOT_MISSING`.
+- After a dispatch error other than `ErrDispatchRejected`, call `FindChild` before anything else.
+- Send reply text from the `Render*` functions as the only content item, with no structured copy.
+
+## Commands
+
+```
+go test -count=1 ./...
+go vet ./...
+gofmt -l .
+go test -race -count=1 ./...    # needs a C compiler
+CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build ./...
+```
+
+Keep `-count=1`: the test cache cannot see what `internal/archtest` reads through `go list`, so a cached pass proves nothing.
+
+CI runs all of these in parallel jobs, with tests on Linux and Windows.
+
+## Tests
+
+- Table-driven, with `t.Parallel()`. Offline. No sleeps: use `fakes.Clock` with `AwaitWaiters` and `Advance`.
+- `internal/fakes` imports `internal/hub` and `internal/bridge`, so tests there that use fakes must be in package `hub_test` or `bridge_test`.
+- Go 1.25 language level. Every new dependency needs a reason in its PR.

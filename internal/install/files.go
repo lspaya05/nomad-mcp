@@ -22,7 +22,7 @@ func readOptional(path string) (data []byte, exists bool, err error) {
 
 // writeAtomic replaces path with data, so a reader sees the old or the new file
 // and nothing between. A new file gets mode; an existing one keeps its own.
-// check, if given, runs just before the replacement and can refuse it.
+// check, if given, runs before every attempt to replace and can refuse it.
 func writeAtomic(path string, data []byte, mode fs.FileMode, check ...func() error) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return err
@@ -49,12 +49,26 @@ func writeAtomic(path string, data []byte, mode fs.FileMode, check ...func() err
 	if err != nil {
 		return err
 	}
-	for _, c := range check {
-		if err := c(); err != nil {
-			return err
+	return renameChecked(persist, func() error { return os.Rename(f.Name(), path) }, check...)
+}
+
+// renameChecked renames under retry, running the checks before every attempt:
+// another program can write the file while an attempt is refused. A check's own
+// error ends the attempts.
+func renameChecked(retry func(func() error) error, rename func() error, check ...func() error) error {
+	var refused error
+	err := retry(func() error {
+		for _, c := range check {
+			if refused = c(); refused != nil {
+				return nil
+			}
 		}
+		return rename()
+	})
+	if refused != nil {
+		return refused
 	}
-	return persist(func() error { return os.Rename(f.Name(), path) })
+	return err
 }
 
 // edit is a planned change to a file that the user also owns.

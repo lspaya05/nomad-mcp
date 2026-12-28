@@ -308,6 +308,22 @@ func (c *Client) Uninstall(ctx context.Context) error {
 			return err
 		}
 	}
+	// install removes the programs. A machine whose join stopped before that has
+	// only what join added.
+	if _, err := os.Stat(c.Install.Root()); err == nil || st == (state{}) {
+		if err := c.Install.Uninstall(ctx); err != nil {
+			return err
+		}
+	}
+	// While a tab runs a version, the launcher stays, and so must the way to it.
+	if _, err := os.Stat(c.Install.Launcher()); err == nil {
+		return nil
+	}
+	return c.removeAdded(ctx, st)
+}
+
+// removeAdded takes away the PATH entry and join's own files.
+func (c *Client) removeAdded(ctx context.Context, st state) error {
 	if st.Link != "" {
 		if target, err := os.Readlink(st.Link); err == nil && target == c.Install.Launcher() {
 			if err := os.Remove(st.Link); err != nil {
@@ -320,13 +336,13 @@ func (c *Client) Uninstall(ctx context.Context) error {
 			return err
 		}
 	}
-	// Before install's uninstall, which removes the directory if it is empty.
 	for _, f := range []string{c.stateFile(), c.pendingFile()} {
 		if err := os.Remove(f); err != nil && !errors.Is(err, fs.ErrNotExist) {
 			return err
 		}
 	}
-	return c.Install.Uninstall(ctx)
+	_ = os.Remove(c.dir()) // only if empty
+	return nil
 }
 
 // Doctor reports what works, one line each, and fails if anything does not.

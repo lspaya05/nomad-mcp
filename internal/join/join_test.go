@@ -262,6 +262,33 @@ func TestJoinAsClientAndUninstall(t *testing.T) {
 	}
 }
 
+// A tab keeps the programs, so it keeps the command that removes them too.
+func TestUninstallWithATabOpen(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t)
+	code, _ := e.invite(false)
+	if err := e.join(code); err != nil {
+		t.Fatal(err)
+	}
+	done, err := install.Hold(filepath.Join(e.client.Install.Root(), "versions", testVersion, "pane-cluster"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := e.client.Uninstall(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Readlink(e.link()); err != nil {
+		t.Error("pane-cluster left the PATH while its programs stayed")
+	}
+	done()
+	if err := e.client.Uninstall(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Lstat(e.link()); !os.IsNotExist(err) {
+		t.Error("the link was left")
+	}
+}
+
 // A second code on a joined machine replaces its credential.
 func TestJoinAgainReplacesTheToken(t *testing.T) {
 	t.Parallel()

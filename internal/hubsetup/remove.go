@@ -43,7 +43,10 @@ func (s *Setup) Uninstall(ctx context.Context, yes, deleteData bool) error {
 				return err
 			}
 		}
-		delete(rec.Made, madeBridge)
+		// A tab that still runs the bridge keeps it, for a later uninstall.
+		if !m.Exists(launcher) {
+			delete(rec.Made, madeBridge)
+		}
 	}
 	if rec.Made[madeLinger] {
 		if _, err := m.Do(ctx, "loginctl", "disable-linger", rec.Person); err != nil {

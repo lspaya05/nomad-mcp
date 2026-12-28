@@ -31,16 +31,18 @@ func (h *Hub) verifyRunner(r *http.Request) (runID, allocationID string, err err
 	return runID, allocationID, contract.ValidateRunID(runID)
 }
 
-// runnerRun returns an unfinished run if the allocation belongs to its child job.
-// The runner can call before the hub recorded the child or the allocation, so
-// those are looked up. The caller holds the run's lock.
+// runnerRun returns an unfinished run to the allocation it is bound to: the first
+// one recorded for its child job. Any other is refused for good, also a
+// replacement of the same child, so that tests do not run twice. The runner can
+// call before the hub recorded the child or the allocation, so those are looked
+// up. The caller holds the run's lock.
 func (h *Hub) runnerRun(ctx context.Context, runID, allocationID string) (run, error) {
 	row, err := h.store.run(ctx, runID)
 	if err != nil {
 		return run{}, err
 	}
 	if row.AllocationID != allocationID {
-		if row.DispatchedAt == 0 {
+		if row.AllocationID != "" || row.DispatchedAt == 0 {
 			return run{}, contract.NotFound()
 		}
 		child := row.ChildID
@@ -62,7 +64,10 @@ func (h *Hub) runnerRun(ctx context.Context, runID, allocationID string) (run, e
 		}
 		// A finished run is not written to again.
 		if !row.State.Terminal() {
-			row.ChildID, row.AllocationID = child, allocationID
+			if err := h.store.bind(ctx, &row, allocationID); err != nil {
+				return run{}, err
+			}
+			row.ChildID = child
 			if row.State == contract.StateDispatching {
 				err = h.move(ctx, &row, contract.StateQueued)
 			} else {

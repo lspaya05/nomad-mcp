@@ -10,16 +10,22 @@ import (
 	"time"
 )
 
-const defaultRetention = 7 * 24 * time.Hour
+const (
+	defaultRetention     = 7 * 24 * time.Hour
+	defaultMaxSnapshots  = 50
+	defaultSnapshotBytes = 1 << 30
+)
 
 // Policy says what clients may run. It is read from a JSON file:
 //
 //	{
-//	  "templates": ["go-test"],
+//	  "templates": ["go"],
 //	  "profiles": ["small", "large"],
 //	  "max_concurrent_per_client": 2,
 //	  "max_queued": 20,
-//	  "retention": "168h"
+//	  "retention": "168h",
+//	  "max_snapshots_per_client": 50,
+//	  "max_snapshot_bytes_per_client": 1073741824
 //	}
 type Policy struct {
 	Templates []string
@@ -31,10 +37,15 @@ type Policy struct {
 	MaxQueued int
 	// Retention is how long snapshots, logs and reports are kept.
 	Retention time.Duration
+	// MaxSnapshotsPerClient and MaxSnapshotBytesPerClient bound what one client
+	// keeps stored. An upload over either removes that client's oldest snapshots
+	// that no unfinished run uses, and is refused if that is not enough.
+	MaxSnapshotsPerClient     int
+	MaxSnapshotBytesPerClient int64
 }
 
-// ParsePolicy reads a policy. Unknown keys are errors. Only retention may be
-// left out.
+// ParsePolicy reads a policy. Unknown keys are errors. Only retention and the
+// two snapshot limits may be left out.
 func ParsePolicy(data []byte) (Policy, error) {
 	var file struct {
 		Templates              []string `json:"templates"`
@@ -42,6 +53,8 @@ func ParsePolicy(data []byte) (Policy, error) {
 		MaxConcurrentPerClient int      `json:"max_concurrent_per_client"`
 		MaxQueued              *int     `json:"max_queued"`
 		Retention              string   `json:"retention"`
+		MaxSnapshots           *int     `json:"max_snapshots_per_client"`
+		MaxSnapshotBytes       *int64   `json:"max_snapshot_bytes_per_client"`
 	}
 	d := json.NewDecoder(bytes.NewReader(data))
 	d.DisallowUnknownFields()
@@ -68,6 +81,16 @@ func ParsePolicy(data []byte) (Policy, error) {
 		return Policy{}, errors.New("policy: max_queued must be 0 or more")
 	}
 	p.MaxQueued = *file.MaxQueued
+	p.MaxSnapshotsPerClient, p.MaxSnapshotBytesPerClient = defaultMaxSnapshots, defaultSnapshotBytes
+	if n := file.MaxSnapshots; n != nil {
+		p.MaxSnapshotsPerClient = *n
+	}
+	if n := file.MaxSnapshotBytes; n != nil {
+		p.MaxSnapshotBytesPerClient = *n
+	}
+	if p.MaxSnapshotsPerClient < 1 || p.MaxSnapshotBytesPerClient < 1 {
+		return Policy{}, errors.New("policy: the snapshot limits must be at least 1")
+	}
 	if file.Retention != "" {
 		r, err := time.ParseDuration(file.Retention)
 		if err != nil || r <= 0 {

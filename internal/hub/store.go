@@ -25,6 +25,7 @@ var migrations = []string{
 	CREATE TABLE snapshots (
 		client_id   TEXT NOT NULL REFERENCES clients(name),
 		digest      TEXT NOT NULL,
+		size        INTEGER NOT NULL,
 		uploaded_at INTEGER NOT NULL,
 		PRIMARY KEY (client_id, digest)
 	);
@@ -42,6 +43,8 @@ var migrations = []string{
 		reason           TEXT NOT NULL DEFAULT '',
 		child_job_id     TEXT NOT NULL DEFAULT '',
 		allocation_id    TEXT NOT NULL DEFAULT '',
+		stop_sent        INTEGER NOT NULL DEFAULT 0,
+		stop_pending     INTEGER NOT NULL DEFAULT 0,
 		created_at       INTEGER NOT NULL,
 		dispatched_at    INTEGER NOT NULL DEFAULT 0,
 		last_dispatch_at INTEGER NOT NULL DEFAULT 0,
@@ -147,11 +150,15 @@ type run struct {
 	Counts                                              contract.Counts
 	FailedTest, FailureMessage                          string
 	LogSize, JUnitSize                                  int
+	// StopSent means the scheduler accepted a Stop. StopPending means an ended
+	// run's child is still to be stopped.
+	StopSent, StopPending bool
 }
 
 const runColumns = `id, client_id, scope, request_id, input_hash, template, profile, digest, state, reason,
 	child_job_id, allocation_id, created_at, dispatched_at, last_dispatch_at, finished_at,
-	passed, failed, skipped, failed_test, failure_message, log_size, junit_size`
+	passed, failed, skipped, failed_test, failure_message, log_size, junit_size,
+	stop_sent, stop_pending`
 
 type querier interface {
 	QueryRowContext(context.Context, string, ...any) *sql.Row
@@ -163,7 +170,8 @@ func queryRun(ctx context.Context, q querier, where string, args ...any) (run, e
 	err := q.QueryRowContext(ctx, "SELECT "+runColumns+" FROM runs WHERE "+where, args...).Scan(
 		&r.ID, &r.ClientID, &r.Scope, &r.RequestID, &r.InputHash, &r.Template, &r.Profile, &r.Digest, &r.State, &r.Reason,
 		&r.ChildID, &r.AllocationID, &r.CreatedAt, &r.DispatchedAt, &r.LastDispatchAt, &r.FinishedAt,
-		&r.Counts.Passed, &r.Counts.Failed, &r.Counts.Skipped, &r.FailedTest, &r.FailureMessage, &r.LogSize, &r.JUnitSize)
+		&r.Counts.Passed, &r.Counts.Failed, &r.Counts.Skipped, &r.FailedTest, &r.FailureMessage, &r.LogSize, &r.JUnitSize,
+		&r.StopSent, &r.StopPending)
 	return r, err
 }
 
@@ -185,17 +193,28 @@ func (s *Store) ownedRun(ctx context.Context, who contract.Identity, id string) 
 }
 
 // save writes a run's mutable columns if its stored state is still from. A change
-// of state must be in the contract's table.
+// of state must be in the contract's table. Only bind writes the allocation.
 func (s *Store) save(ctx context.Context, from contract.State, r run) error {
 	if from != r.State && !contract.CanTransition(from, r.State) {
 		return fmt.Errorf("run cannot move from %q to %q", from, r.State)
 	}
-	res, err := s.db.ExecContext(ctx, `UPDATE runs SET state = ?, reason = ?, child_job_id = ?, allocation_id = ?,
+	res, err := s.db.ExecContext(ctx, `UPDATE runs SET state = ?, reason = ?, child_job_id = ?, stop_sent = ?, stop_pending = ?,
 		dispatched_at = ?, last_dispatch_at = ?, finished_at = ?, passed = ?, failed = ?, skipped = ?,
 		failed_test = ?, failure_message = ? WHERE id = ? AND state = ?`,
-		r.State, r.Reason, r.ChildID, r.AllocationID, r.DispatchedAt, r.LastDispatchAt, r.FinishedAt,
+		r.State, r.Reason, r.ChildID, r.StopSent, r.StopPending, r.DispatchedAt, r.LastDispatchAt, r.FinishedAt,
 		r.Counts.Passed, r.Counts.Failed, r.Counts.Skipped, r.FailedTest, r.FailureMessage, r.ID, from)
 	return oneRow(res, err)
+}
+
+// bind ties a run to its first allocation. A run that has one keeps it.
+func (s *Store) bind(ctx context.Context, r *run, allocationID string) error {
+	err := oneRow(s.db.ExecContext(ctx, "UPDATE runs SET allocation_id = ? WHERE id = ? AND allocation_id = ''",
+		allocationID, r.ID))
+	if err != nil {
+		return err
+	}
+	r.AllocationID = allocationID
+	return nil
 }
 
 func oneRow(res sql.Result, err error) error {
@@ -233,25 +252,26 @@ func (s *Store) claim(ctx context.Context, r *run, now time.Time, limit int) (bo
 	return true, nil
 }
 
-// unfinished lists the runs that have not ended, oldest first.
-func (s *Store) unfinished(ctx context.Context) ([]string, error) {
-	return s.strings(ctx, "SELECT id FROM runs WHERE state NOT IN (?, ?, ?, ?) ORDER BY seq",
+// work lists the runs to drive, oldest first: those still waiting for a slot, and
+// the others that have not ended or whose child is still to be stopped.
+func (s *Store) work(ctx context.Context) (pending, active []string, err error) {
+	rows, err := s.db.QueryContext(ctx, "SELECT id, state FROM runs WHERE state NOT IN (?, ?, ?, ?) OR stop_pending ORDER BY seq",
 		contract.StatePassed, contract.StateFailed, contract.StateInfraError, contract.StateCanceled)
-}
-
-func (s *Store) strings(ctx context.Context, query string, args ...any) ([]string, error) {
-	rows, err := s.db.QueryContext(ctx, query, args...)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	defer rows.Close()
-	var out []string
 	for rows.Next() {
-		var v string
-		if err := rows.Scan(&v); err != nil {
-			return nil, err
+		var id string
+		var state contract.State
+		if err := rows.Scan(&id, &state); err != nil {
+			return nil, nil, err
 		}
-		out = append(out, v)
+		if state == contract.StatePending {
+			pending = append(pending, id)
+		} else {
+			active = append(active, id)
+		}
 	}
-	return out, rows.Err()
+	return pending, active, rows.Err()
 }

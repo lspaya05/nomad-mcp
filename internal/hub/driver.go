@@ -3,6 +3,7 @@ package hub
 import (
 	"context"
 	"errors"
+	"sync"
 	"time"
 
 	"github.com/lspaya05/nomad-mcp/internal/contract"
@@ -22,20 +23,24 @@ const (
 	dispatchSettle = time.Minute
 	// callTimeout bounds one scheduler call. It is shorter than dispatchSettle.
 	callTimeout = 10 * time.Second
+	// parallelRuns bounds how many sent runs one pass drives at once.
+	parallelRuns = 8
 )
 
 var errCrash = errors.New("simulated crash")
 
-// Reconcile advances every unfinished run one step, oldest first.
+// Reconcile advances every unfinished run one step. Sent runs are driven side by
+// side, so one slow scheduler call does not hold up the others. Pending runs go
+// one at a time, oldest first.
 func (h *Hub) Reconcile(ctx context.Context) {
-	ids, err := h.store.unfinished(ctx)
+	pending, active, err := h.store.work(ctx)
 	if err != nil {
 		if ctx.Err() == nil {
 			h.log.Error("list unfinished runs", "err", err)
 		}
 		return
 	}
-	for _, id := range ids {
+	try := func(id string) {
 		if ctx.Err() != nil {
 			return
 		}
@@ -43,6 +48,21 @@ func (h *Hub) Reconcile(ctx context.Context) {
 			h.log.Warn("run not advanced; will retry", "run", id, "err", err)
 		}
 	}
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		for _, id := range pending {
+			try(id)
+		}
+	})
+	slots := make(chan struct{}, parallelRuns)
+	for _, id := range active {
+		slots <- struct{}{}
+		wg.Go(func() {
+			defer func() { <-slots }()
+			try(id)
+		})
+	}
+	wg.Wait()
 }
 
 func (h *Hub) advance(ctx context.Context, runID string) error {
@@ -74,6 +94,9 @@ func (h *Hub) step(ctx context.Context, r *run) error {
 		child, err := h.findChild(ctx, r.ID)
 		switch {
 		case errors.Is(err, ErrChildNotFound):
+			if h.since(r.LastDispatchAt) < dispatchSettle {
+				return nil // the earlier call may still be in flight
+			}
 			if h.since(r.DispatchedAt) >= redispatchWindow {
 				return h.finish(ctx, r, false, "dispatch outcome unknown and too old to retry")
 			}
@@ -93,6 +116,9 @@ func (h *Hub) step(ctx context.Context, r *run) error {
 		return h.observe(ctx, r)
 	case contract.StateCanceling:
 		return h.stop(ctx, r)
+	}
+	if r.StopPending {
+		return h.chase(ctx, r)
 	}
 	return nil
 }
@@ -138,10 +164,14 @@ func (h *Hub) observe(ctx context.Context, r *run) error {
 	if err != nil {
 		return err
 	}
-	before := *r
-	if o.AllocationID != "" {
-		r.AllocationID = o.AllocationID
+	replaced, err := h.sawAllocation(ctx, r, o.AllocationID)
+	if err != nil {
+		return err
 	}
+	if replaced {
+		return h.lose(ctx, r, "the scheduler replaced the allocation")
+	}
+	before := *r
 	switch o.State {
 	case ChildQueued:
 		if r.State == contract.StateQueued {
@@ -155,8 +185,7 @@ func (h *Hub) observe(ctx context.Context, r *run) error {
 	case ChildExited:
 		return h.finish(ctx, r, true, orElse(o.Reason, "the allocation exited without a result"))
 	case ChildLost:
-		h.stopLost(ctx, r)
-		return h.finish(ctx, r, false, orElse(o.Reason, "the allocation was lost"))
+		return h.lose(ctx, r, orElse(o.Reason, "the allocation was lost"))
 	}
 	if *r == before {
 		return nil
@@ -192,46 +221,90 @@ func (h *Hub) stop(ctx context.Context, r *run) error {
 	for stopped := false; ; stopped = true {
 		o, err := h.look(ctx, r.ChildID)
 		if errors.Is(err, ErrChildNotFound) {
-			return h.finish(ctx, r, false, "the scheduler no longer knows the child job, so the exit is unconfirmed")
+			// Forgetting confirms an exit only for a child that was stopped and
+			// never had an allocation. A scheduler forgets a stopped job even if
+			// its worker never came back.
+			return h.finish(ctx, r, r.StopSent && r.AllocationID == "",
+				"the scheduler no longer knows the child job, so the exit is unconfirmed")
 		}
 		if err != nil && stopped {
 			return err
 		}
 		// Without a first look, still try to stop.
 		if err == nil {
-			if o.AllocationID != "" && o.AllocationID != r.AllocationID {
-				r.AllocationID = o.AllocationID
-				if err := h.store.save(ctx, r.State, *r); err != nil {
-					return err
-				}
+			replaced, err := h.sawAllocation(ctx, r, o.AllocationID)
+			if err != nil {
+				return err
 			}
-			switch o.State {
-			case ChildExited:
+			switch {
+			case replaced:
+				return h.lose(ctx, r, "the scheduler replaced the allocation while canceling")
+			case o.State == ChildExited:
 				return h.finish(ctx, r, true, "")
-			case ChildLost:
-				h.stopLost(ctx, r)
-				return h.finish(ctx, r, false, orElse(o.Reason, "the allocation was lost while canceling"))
+			case o.State == ChildLost:
+				return h.lose(ctx, r, orElse(o.Reason, "the allocation was lost while canceling"))
 			}
 		}
 		if stopped {
 			return nil
 		}
-		callCtx, cancel := context.WithTimeout(ctx, callTimeout)
-		err = h.scheduler.Stop(callCtx, r.ChildID)
-		cancel()
-		if err != nil && !errors.Is(err, ErrChildNotFound) {
+		err = h.stopChild(ctx, r.ChildID)
+		switch {
+		case errors.Is(err, ErrChildNotFound):
+		case err != nil:
 			return err
+		case !r.StopSent:
+			r.StopSent = true
+			if err := h.store.save(ctx, r.State, *r); err != nil {
+				return err
+			}
 		}
 	}
 }
 
-// stopLost asks once that a lost child not come back.
-func (h *Hub) stopLost(ctx context.Context, r *run) {
+// sawAllocation binds a run to the first allocation seen for it, and reports
+// whether this is another one.
+func (h *Hub) sawAllocation(ctx context.Context, r *run, allocationID string) (replaced bool, err error) {
+	switch {
+	case allocationID == "":
+		return false, nil
+	case r.AllocationID == "":
+		return false, h.store.bind(ctx, r, allocationID)
+	}
+	return r.AllocationID != allocationID, nil
+}
+
+// lose ends a run whose allocation the scheduler gave up on. Its child may still
+// start or come back, so it stays to be stopped, across restarts.
+func (h *Hub) lose(ctx context.Context, r *run, reason string) error {
+	r.StopPending = true
+	if err := h.finish(ctx, r, false, reason); err != nil {
+		return err
+	}
+	return h.chase(ctx, r)
+}
+
+// chase stops the child of an ended run until the scheduler confirms that nothing
+// runs or forgets the child.
+func (h *Hub) chase(ctx context.Context, r *run) error {
+	err := h.stopChild(ctx, r.ChildID)
+	if err == nil {
+		var o Observation
+		if o, err = h.look(ctx, r.ChildID); err == nil && o.State != ChildExited {
+			return nil
+		}
+	}
+	if err != nil && !errors.Is(err, ErrChildNotFound) {
+		return err
+	}
+	r.StopPending = false
+	return h.store.save(ctx, r.State, *r)
+}
+
+func (h *Hub) stopChild(ctx context.Context, childID string) error {
 	ctx, cancel := context.WithTimeout(ctx, callTimeout)
 	defer cancel()
-	if err := h.scheduler.Stop(ctx, r.ChildID); err != nil {
-		h.log.Warn("could not stop a lost child", "run", r.ID, "err", err)
-	}
+	return h.scheduler.Stop(ctx, childID)
 }
 
 // finish ends a run that has no runner result.

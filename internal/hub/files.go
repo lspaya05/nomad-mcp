@@ -120,6 +120,88 @@ func readAt(path string, offset, max int) ([]byte, int, error) {
 	return buf[:n], int(info.Size()), nil
 }
 
+// keepSnapshot stores a verified upload for a client, making room within the
+// client's limits first.
+func (h *Hub) keepSnapshot(ctx context.Context, clientID string, u upload) error {
+	h.files.Lock()
+	defer h.files.Unlock()
+	path := h.store.snapshotPath(clientID, u.digest)
+	var evicted []string
+	err := h.store.tx(ctx, func(tx *sql.Tx) error {
+		var err error
+		if evicted, err = h.makeRoom(ctx, tx, clientID, u); err != nil {
+			return err
+		}
+		// A stored file already has these bytes, and may be being downloaded.
+		if _, err := os.Stat(path); err != nil {
+			if err := u.moveTo(path); err != nil {
+				return err
+			}
+		}
+		_, err = tx.ExecContext(ctx, `INSERT INTO snapshots (client_id, digest, size, uploaded_at) VALUES (?, ?, ?, ?)
+			ON CONFLICT (client_id, digest) DO UPDATE SET uploaded_at = excluded.uploaded_at`,
+			clientID, u.digest, u.size, h.clock.Now().UnixMilli())
+		return err
+	})
+	if err != nil {
+		return err
+	}
+	for _, digest := range evicted {
+		if err := os.Remove(h.store.snapshotPath(clientID, digest)); err != nil {
+			h.log.Warn("evicted snapshot left for cleanup", "err", err)
+		}
+	}
+	return nil
+}
+
+// makeRoom deletes the rows of the client's oldest unused snapshots until the
+// upload fits, and returns their digests. If it cannot fit, nothing is deleted.
+func (h *Hub) makeRoom(ctx context.Context, tx *sql.Tx, clientID string, u upload) ([]string, error) {
+	var count int
+	var total int64
+	err := tx.QueryRowContext(ctx, "SELECT COUNT(*), COALESCE(SUM(size), 0) FROM snapshots WHERE client_id = ? AND digest <> ?",
+		clientID, u.digest).Scan(&count, &total)
+	if err != nil {
+		return nil, err
+	}
+	fits := func() bool {
+		return count < h.policy.MaxSnapshotsPerClient && total+int64(u.size) <= h.policy.MaxSnapshotBytesPerClient
+	}
+	if fits() {
+		return nil, nil
+	}
+	rows, err := tx.QueryContext(ctx, `SELECT digest, size FROM snapshots WHERE client_id = ?1 AND digest <> ?2
+		AND NOT EXISTS (SELECT 1 FROM runs r WHERE r.client_id = ?1 AND r.digest = snapshots.digest
+			AND r.state NOT IN (?3, ?4, ?5, ?6))
+		ORDER BY uploaded_at, digest`, clientID, u.digest,
+		contract.StatePassed, contract.StateFailed, contract.StateInfraError, contract.StateCanceled)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var digests []string
+	for !fits() && rows.Next() {
+		var digest string
+		var size int64
+		if err := rows.Scan(&digest, &size); err != nil {
+			return nil, err
+		}
+		digests, count, total = append(digests, digest), count-1, total-size
+	}
+	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
+		return nil, err
+	}
+	if !fits() {
+		return nil, contract.NewError(contract.CodePolicyDenied, "snapshot storage is full; wait for runs to finish")
+	}
+	for _, digest := range digests {
+		if _, err := tx.ExecContext(ctx, "DELETE FROM snapshots WHERE client_id = ? AND digest = ?", clientID, digest); err != nil {
+			return nil, err
+		}
+	}
+	return digests, nil
+}
+
 // Cleanup removes snapshots uploaded or submitted, and logs and reports of runs
 // ended, longer ago than the retention. Files of unfinished runs stay. Run rows
 // stay, so a repeated request still finds its run.

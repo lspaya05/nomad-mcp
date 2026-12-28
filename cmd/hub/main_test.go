@@ -11,6 +11,7 @@ import (
 	"regexp"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/lspaya05/nomad-mcp/internal/fakes"
 	"github.com/lspaya05/nomad-mcp/internal/hub"
@@ -62,7 +63,7 @@ func TestDefaultListenIsLoopback(t *testing.T) {
 
 func writePolicy(t *testing.T, dir string) {
 	t.Helper()
-	policy := `{"templates":["go-test"],"profiles":["small"],"max_concurrent_per_client":1,"max_queued":1}`
+	policy := `{"templates":["go"],"profiles":["small"],"max_concurrent_per_client":1,"max_queued":1}`
 	if err := os.WriteFile(filepath.Join(dir, "policy.json"), []byte(policy), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -76,6 +77,48 @@ func TestServeWithoutSchedulerFails(t *testing.T) {
 	if code := run(t.Context(), []string{"serve", "-data", dir}, io.Discard, &stderr, newScheduler); code != 1 ||
 		!strings.Contains(stderr.String(), "no scheduler") {
 		t.Fatalf("serve = %d %q", code, stderr.String())
+	}
+}
+
+func TestShutdownEndsAPendingWait(t *testing.T) {
+	t.Parallel()
+	listener, err := new(net.ListenConfig).Listen(t.Context(), "tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	waiting := make(chan struct{})
+	release := make(chan struct{})
+	defer close(release)
+	server := hub.NewServer("", http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		close(waiting)
+		select {
+		case <-r.Context().Done(): // as a status wait does
+		case <-release:
+		}
+	}))
+	done := make(chan error, 1)
+	go func() { done <- serveUntil(ctx, server, listener) }()
+	go func() {
+		req, err := http.NewRequestWithContext(t.Context(), "GET", "http://"+listener.Addr().String(), nil)
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		if resp, err := http.DefaultClient.Do(req); err == nil {
+			resp.Body.Close()
+		}
+	}()
+	<-waiting
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Error(err)
+		}
+	case <-time.After(5 * time.Second): // only reached when broken
+		t.Error("shutdown sat out the wait")
 	}
 }
 

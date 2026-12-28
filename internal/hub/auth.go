@@ -21,8 +21,8 @@ func hashToken(token string) []byte {
 }
 
 // AddClient creates a client and returns its credential, which is not stored and
-// cannot be shown again. Adding a revoked name gives it a new credential and the
-// runs it had before.
+// cannot be shown again. A name is never reused, also after it was revoked, so
+// that nobody inherits another's runs.
 func (s *Store) AddClient(ctx context.Context, name string) (string, error) {
 	// The name is also a directory, so it must not be a Windows device either.
 	probe := contract.Identity{ClientID: name, Scope: "pane:probe"}
@@ -32,32 +32,35 @@ func (s *Store) AddClient(ctx context.Context, name string) (string, error) {
 	var random [32]byte
 	rand.Read(random[:])
 	token := base64.RawURLEncoding.EncodeToString(random[:])
-	err := s.tx(ctx, func(tx *sql.Tx) error {
-		var revoked bool
-		switch err := tx.QueryRowContext(ctx, "SELECT revoked FROM clients WHERE name = ?", name).Scan(&revoked); {
-		case errors.Is(err, sql.ErrNoRows):
-		case err != nil:
-			return err
-		case !revoked:
-			return fmt.Errorf("client %s already exists; revoke it first to replace its credential", name)
-		}
-		_, err := tx.ExecContext(ctx, `INSERT INTO clients (name, token_hash) VALUES (?, ?)
-			ON CONFLICT (name) DO UPDATE SET token_hash = excluded.token_hash, revoked = 0`, name, hashToken(token))
-		return err
-	})
+	err := oneRow(s.db.ExecContext(ctx, "INSERT INTO clients (name, token_hash) VALUES (?, ?) ON CONFLICT (name) DO NOTHING",
+		name, hashToken(token)))
+	if errors.Is(err, errStale) {
+		return "", fmt.Errorf("client name %s was already used; names are never reused, so pick another", name)
+	}
 	if err != nil {
 		return "", err
 	}
 	return token, nil
 }
 
-// RevokeClient stops a client's credential from working. Its runs stay.
+// RevokeClient stops a client's credential from working and cancels its
+// unfinished runs, so that none of them still starts. A running hub stops them on
+// its next pass.
 func (s *Store) RevokeClient(ctx context.Context, name string) error {
-	err := oneRow(s.db.ExecContext(ctx, "UPDATE clients SET revoked = 1 WHERE name = ? AND revoked = 0", name))
-	if errors.Is(err, errStale) {
-		return fmt.Errorf("no active client named %q", name)
-	}
-	return err
+	return s.tx(ctx, func(tx *sql.Tx) error {
+		err := oneRow(tx.ExecContext(ctx, "UPDATE clients SET revoked = 1 WHERE name = ? AND revoked = 0", name))
+		if errors.Is(err, errStale) {
+			return fmt.Errorf("no active client named %q", name)
+		}
+		if err != nil {
+			return err
+		}
+		// The contract's table allows canceling from each of these.
+		_, err = tx.ExecContext(ctx, "UPDATE runs SET state = ?, reason = '' WHERE client_id = ? AND state IN (?, ?, ?, ?)",
+			contract.StateCanceling, name,
+			contract.StatePending, contract.StateDispatching, contract.StateQueued, contract.StateRunning)
+		return err
+	})
 }
 
 // authenticate returns the client that a credential belongs to. It compares

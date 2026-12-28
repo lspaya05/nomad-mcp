@@ -73,19 +73,16 @@ func TestCredentials(t *testing.T) {
 	}
 	wantCode(t, e.do("GET", path, e.token, "", nil), contract.CodeInvalidArgument)
 
-	// A replaced credential works and the old one does not.
+	// A name is never given out again, revoked or not.
 	if _, err := e.store.AddClient(t.Context(), "alice"); err == nil {
 		t.Error("added an existing client")
 	}
-	if err := e.store.RevokeClient(t.Context(), "alice"); err != nil {
-		t.Fatal(err)
+	if _, err := e.store.AddClient(t.Context(), "bob"); err == nil {
+		t.Error("added a revoked client")
 	}
-	if err := e.store.RevokeClient(t.Context(), "alice"); err == nil {
+	if err := e.store.RevokeClient(t.Context(), "bob"); err == nil {
 		t.Error("revoked twice")
 	}
-	old := e.token
-	e.token = e.addClient("alice")
-	wantCode(t, e.do("GET", path, old, scope, nil), contract.CodeUnauthorized)
 	e.wantState(id, contract.StateRunning)
 }
 
@@ -129,9 +126,9 @@ func TestSubmitRejects(t *testing.T) {
 		"not JSON": {"{", contract.CodeInvalidArgument},
 		"too large": {`{"request_id":"` + string(bytes.Repeat([]byte("a"), contract.MaxJSONBytes)) + `"}`,
 			contract.CodeInvalidArgument},
-		"invalid":  {`{"request_id":"r","template":"go-test","profile":"small"}`, contract.CodeInvalidArgument},
+		"invalid":  {`{"request_id":"r","template":"go","profile":"small"}`, contract.CodeInvalidArgument},
 		"template": {`{"request_id":"r","template":"other","profile":"small","snapshot_digest":"` + digest + `"}`, contract.CodePolicyDenied},
-		"profile":  {`{"request_id":"r","template":"go-test","profile":"huge","snapshot_digest":"` + digest + `"}`, contract.CodePolicyDenied},
+		"profile":  {`{"request_id":"r","template":"go","profile":"huge","snapshot_digest":"` + digest + `"}`, contract.CodePolicyDenied},
 	} {
 		t.Run(name, func(t *testing.T) {
 			wantCode(t, e.do("POST", contract.SubmitPath(), e.token, scope, []byte(tc.body)), tc.code)
@@ -182,19 +179,22 @@ func (errReader) Read([]byte) (int, error) { return 0, io.ErrUnexpectedEOF }
 
 func TestParsePolicy(t *testing.T) {
 	t.Parallel()
-	const ok = `"templates":["go-test"],"profiles":["small"],"max_concurrent_per_client":1,"max_queued":0`
+	const ok = `"templates":["go"],"profiles":["small"],"max_concurrent_per_client":1,"max_queued":0`
 	p, err := hub.ParsePolicy([]byte(`{` + ok + `}`))
-	if err != nil || p.Retention != 7*24*time.Hour || p.MaxQueued != 0 {
+	if err != nil || p.Retention != 7*24*time.Hour || p.MaxQueued != 0 ||
+		p.MaxSnapshotsPerClient != 50 || p.MaxSnapshotBytesPerClient != 1<<30 {
 		t.Fatalf("policy = %+v, %v", p, err)
 	}
 	for name, text := range map[string]string{
 		"unknown key":    `{` + ok + `,"max_queue":1}`,
 		"trailing data":  `{` + ok + `}{}`,
 		"no templates":   `{"profiles":["small"],"max_concurrent_per_client":1,"max_queued":0}`,
-		"no profiles":    `{"templates":["go-test"],"max_concurrent_per_client":1,"max_queued":0}`,
-		"no concurrency": `{"templates":["go-test"],"profiles":["small"],"max_queued":0}`,
-		"no queue limit": `{"templates":["go-test"],"profiles":["small"],"max_concurrent_per_client":1}`,
+		"no profiles":    `{"templates":["go"],"max_concurrent_per_client":1,"max_queued":0}`,
+		"no concurrency": `{"templates":["go"],"profiles":["small"],"max_queued":0}`,
+		"no queue limit": `{"templates":["go"],"profiles":["small"],"max_concurrent_per_client":1}`,
 		"bad retention":  `{` + ok + `,"retention":"-1h"}`,
+		"no snapshots":   `{` + ok + `,"max_snapshots_per_client":0}`,
+		"no bytes":       `{` + ok + `,"max_snapshot_bytes_per_client":0}`,
 	} {
 		if _, err := hub.ParsePolicy([]byte(text)); err == nil {
 			t.Errorf("%s: accepted", name)

@@ -165,7 +165,9 @@ func (h *Hub) insert(ctx context.Context, who contract.Identity, req contract.Su
 		switch {
 		case err == nil:
 			if old.InputHash != req.InputHash() {
-				return contract.NewError(contract.CodeRequestConflict, "request_id was used with different inputs")
+				// The run is the caller's own, so naming it lets an agent that lost
+				// the first answer recover.
+				return contract.NewError(contract.CodeRequestConflict, "request_id was used by run "+old.ID+" with different inputs")
 			}
 			row, existing = old, true
 			return nil
@@ -177,6 +179,14 @@ func (h *Hub) insert(ctx context.Context, who contract.Identity, req contract.Su
 		}
 		if !slices.Contains(h.policy.Profiles, req.Profile) {
 			return contract.NewError(contract.CodePolicyDenied, "profile is not allowed")
+		}
+		// The client may have been revoked after it authenticated.
+		var revoked bool
+		if err := tx.QueryRowContext(ctx, "SELECT revoked FROM clients WHERE name = ?", who.ClientID).Scan(&revoked); err != nil {
+			return err
+		}
+		if revoked {
+			return errUnauthorized
 		}
 		now := h.clock.Now().UnixMilli()
 		// This also restarts the snapshot's retention.
@@ -199,7 +209,7 @@ func (h *Hub) insert(ctx context.Context, who contract.Identity, req contract.Su
 			return err
 		}
 		row = run{State: contract.StatePending, CreatedAt: now}
-		if mine > 0 || mineActive >= h.policy.MaxConcurrentPerClient {
+		if mine+mineActive >= h.policy.MaxConcurrentPerClient {
 			if pending >= h.policy.MaxQueued {
 				return contract.NewError(contract.CodePolicyDenied, "too many runs are waiting; try again later")
 			}
@@ -347,18 +357,6 @@ func (h *Hub) uploadSnapshot(w http.ResponseWriter, r *http.Request, clientID st
 	if u.digest != digest {
 		return nil, contract.NewError(contract.CodeSnapshotMismatch, "snapshot does not match its digest")
 	}
-	h.files.Lock()
-	defer h.files.Unlock()
-	// A stored file already has these bytes, and may be being downloaded.
-	path := h.store.snapshotPath(clientID, digest)
-	if _, err := os.Stat(path); err != nil {
-		if err := u.moveTo(path); err != nil {
-			return nil, err
-		}
-	}
 	// Shutdown cancels the request context; a received upload is still recorded.
-	_, err = h.store.db.ExecContext(context.WithoutCancel(r.Context()), `INSERT INTO snapshots (client_id, digest, uploaded_at) VALUES (?, ?, ?)
-		ON CONFLICT (client_id, digest) DO UPDATE SET uploaded_at = excluded.uploaded_at`,
-		clientID, digest, h.clock.Now().UnixMilli())
-	return nil, err
+	return nil, h.keepSnapshot(context.WithoutCancel(r.Context()), clientID, u)
 }

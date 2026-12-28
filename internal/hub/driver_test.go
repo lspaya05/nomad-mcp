@@ -82,6 +82,7 @@ func TestCrashAroundDispatch(t *testing.T) {
 
 			e.restart()
 			id := e.submit("req").RunID
+			e.clock.Advance(time.Minute)
 			e.hub.Reconcile(t.Context())
 
 			e.wantState(id, contract.StateRunning)
@@ -461,6 +462,7 @@ func TestRunReconcilesAtStartupAndPeriodically(t *testing.T) {
 	id := decode[contract.RunResponse](t, e.trySubmit(e.token, scope, "req"), http.StatusOK).RunID
 
 	e.restart()
+	e.clock.Advance(time.Minute)
 	ctx, cancel := context.WithCancel(t.Context())
 	done := make(chan struct{})
 	go func() {

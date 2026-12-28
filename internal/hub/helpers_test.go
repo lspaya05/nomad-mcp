@@ -22,6 +22,8 @@ const (
 	scope      = "session:lead"
 	otherScope = "pane:worker"
 	archive    = "snapshot bytes"
+	// replacement is a second allocation of the first child.
+	replacement = "alloc-replacement"
 )
 
 func digestOf(s string) string {
@@ -32,16 +34,47 @@ func digestOf(s string) string {
 // counting records how often the hub dispatched; the fake itself hides repeats.
 type counting struct {
 	*fakes.Scheduler
-	dispatches atomic.Int32
+	dispatches, stops atomic.Int32
+	// The hooks below are set before the calls they affect.
+	onDispatch func()
+	onObserve  func(ctx context.Context, childID string, o *hub.Observation)
+	ignoreStop bool // Stop is accepted and does nothing
+}
+
+func (c *counting) Stop(ctx context.Context, childID string) error {
+	c.stops.Add(1)
+	if c.ignoreStop {
+		return nil
+	}
+	return c.Scheduler.Stop(ctx, childID)
+}
+
+func (c *counting) Observe(ctx context.Context, childID string) (hub.Observation, error) {
+	o, err := c.Scheduler.Observe(ctx, childID)
+	if c.onObserve != nil && err == nil {
+		c.onObserve(ctx, childID, &o)
+	}
+	return o, err
+}
+
+// VerifyRunner also accepts the token of a replacement allocation.
+func (c *counting) VerifyRunner(ctx context.Context, token string) (string, error) {
+	if token == fakes.Token(replacement) {
+		return replacement, nil
+	}
+	return c.Scheduler.VerifyRunner(ctx, token)
 }
 
 func (c *counting) Dispatch(ctx context.Context, d hub.Dispatch) (string, error) {
 	c.dispatches.Add(1)
+	if c.onDispatch != nil {
+		c.onDispatch()
+	}
 	return c.Scheduler.Dispatch(ctx, d)
 }
 
 func defaultPolicy() hub.Policy {
-	p, err := hub.ParsePolicy([]byte(`{"templates":["go-test"],"profiles":["small"],"max_concurrent_per_client":50,"max_queued":50}`))
+	p, err := hub.ParsePolicy([]byte(`{"templates":["go"],"profiles":["small"],"max_concurrent_per_client":50,"max_queued":50}`))
 	if err != nil {
 		panic(err)
 	}
@@ -163,7 +196,7 @@ func (e *env) upload(token, data string) {
 
 func submitBody(requestID, data string) []byte {
 	b, _ := json.Marshal(contract.SubmitRequest{
-		RunRequest:     contract.RunRequest{RequestID: requestID, Template: "go-test", Profile: "small"},
+		RunRequest:     contract.RunRequest{RequestID: requestID, Template: "go", Profile: "small"},
 		SnapshotDigest: digestOf(data),
 	})
 	return b
@@ -184,6 +217,16 @@ func (e *env) status(id string) contract.StatusResponse {
 	e.t.Helper()
 	w := e.do("GET", contract.StatusPath(contract.StatusRequest{RunID: id}), e.token, scope, nil)
 	return decode[contract.StatusResponse](e.t, w, http.StatusOK)
+}
+
+// stateOf reads a state without the owner's credential.
+func (e *env) stateOf(id string) contract.State {
+	e.t.Helper()
+	state, err := e.hub.State(e.t.Context(), id)
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	return state
 }
 
 func (e *env) wantState(id string, want contract.State) contract.StatusResponse {

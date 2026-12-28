@@ -157,18 +157,26 @@ func serve(ctx context.Context, args []string, stderr io.Writer, scheduler func(
 	log := slog.New(slog.NewTextHandler(stderr, nil))
 	h := hub.New(store, policy, sched, clock.System{}, log)
 	ctx, cancel := context.WithCancel(ctx)
-	server := hub.NewServer(*listen, h.Handler())
-	// Ending ctx also ends the status waits, so shutdown does not sit them out.
-	server.BaseContext = func(net.Listener) context.Context { return ctx }
 	driven := make(chan struct{})
 	go func() {
 		defer close(driven)
 		h.Run(ctx)
 	}()
+	log.Info("listening", "addr", listener.Addr().String())
+	err = serveUntil(ctx, hub.NewServer(*listen, h.Handler()), listener)
+	cancel()
+	<-driven
+	return err
+}
+
+// serveUntil serves until ctx ends, then shuts down.
+func serveUntil(ctx context.Context, server *http.Server, listener net.Listener) error {
+	// Ending ctx also ends the status waits, so shutdown does not sit them out.
+	server.BaseContext = func(net.Listener) context.Context { return ctx }
 	served := make(chan error, 1)
 	go func() { served <- server.Serve(listener) }()
-	log.Info("listening", "addr", listener.Addr().String())
 
+	var err error
 	select {
 	case err = <-served:
 	case <-ctx.Done():
@@ -177,8 +185,6 @@ func serve(ctx context.Context, args []string, stderr io.Writer, scheduler func(
 		err = server.Shutdown(shutdown)
 		<-served
 	}
-	cancel()
-	<-driven
 	if errors.Is(err, http.ErrServerClosed) {
 		return nil
 	}

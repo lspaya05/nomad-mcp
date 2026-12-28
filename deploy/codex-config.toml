@@ -1,7 +1,8 @@
-# Add to ~/.codex/config.toml. Replace the paths and the tailnet name.
+# `pane-cluster install` writes this table itself. To add it by hand instead, put
+# it in ~/.codex/config.toml and replace the paths and the tailnet name.
 # Keep the paths in single quotes: in double quotes TOML reads a backslash as an
 # escape, so a Windows path such as C:\Users\... makes the whole file invalid.
-[mcp_servers.pane-cluster]
+[mcp_servers.cluster]
 command = '/usr/local/bin/pane-cluster'
 args = ["bridge", "--hub", "https://PI_NAME.TAILNET.ts.net:8444", "--credential-file", '/home/USER/.config/pane-cluster/token']
 # Codex passes only the variables listed here.

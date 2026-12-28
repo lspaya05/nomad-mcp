@@ -53,7 +53,7 @@ func TestRepliesStayWithinBudget(t *testing.T) {
 					t.Errorf("%s: not valid UTF-8", what)
 				}
 			}
-			check("run", RenderRun(RunResponse{testRunID, StateDispatching, true, math.MaxInt}), MaxAckReply)
+			check("run", RenderRun(RunResponse{testRunID, StateDispatching, true, math.MaxInt, ptr(math.MaxInt)}), MaxAckReply)
 			check("cancel", RenderCancel(CancelResponse{testRunID, StateCanceling}), MaxAckReply)
 			check("status", RenderStatus(StatusResponse{testRunID, StateQueued, s, math.MaxInt64, nil}), MaxStatusReply)
 			check("error", RenderError(NewError(CodeSnapshotMismatch, s)), MaxStatusReply)
@@ -170,6 +170,17 @@ func TestOneLine(t *testing.T) {
 	} {
 		if got := OneLine(c.in, c.max); got != c.want {
 			t.Errorf("OneLine(%q, %d) = %q, want %q", c.in, c.max, got, c.want)
+		}
+	}
+}
+
+func ptr[T any](v T) *T { return &v }
+
+func TestRenderRunCertificates(t *testing.T) {
+	t.Parallel()
+	for days, want := range map[int]string{7: "expire in 7 days", 0: "has expired"} {
+		if got := RenderRun(RunResponse{RunID: testRunID, State: StatePending, CertDays: &days}); !strings.Contains(got, want) {
+			t.Errorf("%d: %q", days, got)
 		}
 	}
 }

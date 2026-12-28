@@ -1,4 +1,4 @@
-// Package jobs holds the Nomad job template and ACL policy. Nomad's jobspec
+// Nomad's jobspec
 // parser is not part of its api module, so these tests read the text. The
 // settings below are the ones whose loss would change what a run does.
 package jobs

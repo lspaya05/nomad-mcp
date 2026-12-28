@@ -8,14 +8,22 @@ This repository is public. Never commit personal emails, machine names, tailnet 
 
 | Path | Contents |
 |---|---|
-| `cmd/pane-cluster` | Bridge binary |
-| `cmd/hub` | Hub binary; connects it to Nomad |
+| `cmd/pane-cluster` | Bridge binary, with `install`, `update`, `rollback`, `join`, `doctor` and `uninstall` |
+| `cmd/hub` | Hub binary; connects it to Nomad. `setup`, `invite`, `doctor` and `uninstall` |
 | `cmd/runner` | Program inside the runner image |
 | `cmd/bridgebench` | Measures idle bridges |
+| `cmd/release` | Builds a release; makes the signing key, signs and verifies |
 | `internal/contract` | Wire types, run states, limits, validation, HTTP routes, reply text |
 | `internal/bridge` | MCP side; defines `HubClient`, which it consumes |
 | `internal/hub` | Server side; defines `Scheduler`, which it consumes |
 | `internal/nomad` | Implements `hub.Scheduler` |
+| `internal/release` | Manifest, signature, public keys and reproducible build |
+| `internal/install` | Side-by-side versions, launcher, client configs, schedule; defines `Hub`, which it consumes |
+| `internal/invite` | Join code, and sealing what it gives |
+| `internal/system` | What setup and join touch: files under a root, programs, pinned Nomad |
+| `internal/hubsetup` | Sets the Pi up, makes invites, removes it |
+| `internal/join` | Joins a client or worker, removes it |
+| `scripts/` | `install.sh` and `install.ps1`, filled in by the release build |
 | `internal/runner` | Downloads a snapshot, tests it, uploads the result |
 | `internal/secretfile` | Reads secrets from files only their user can read |
 | `internal/clock` | `Clock` interface and the system clock |
@@ -26,6 +34,7 @@ This repository is public. Never commit personal emails, machine names, tailnet 
 | `jobs/` | Go job template, spawn's reservation job and the hub's Nomad ACL policies |
 | `images/go-runner` | Runner image |
 | `deploy/` | Example configs for the Pi, the worker and Codex |
+| `docs/manual-setup.md` | Every step by hand, updates and releases |
 | `docs/live-test.md` | What is still to be proved on real machines |
 
 `spawn` is off unless the hub's policy turns it on, which waits for the phase 1 proof (`pane-cluster prove`). Its code is in `spawn.go` files.
@@ -37,6 +46,23 @@ This repository is public. Never commit personal emails, machine names, tailnet 
 - `cmd/hub` never depends on `internal/bridge`.
 - Only tests import `internal/fakes`.
 - An interface lives in the package that consumes it.
+
+## Release and install rules
+
+- The signing key never enters the repository, CI or a repository secret. `publicKeys` stays empty until the person makes one; tests use throwaway keys.
+- Only the release workflow creates releases, as drafts, started by a person.
+- The layout under the install root (`bin/pane-cluster.version`, `versions/vX.Y.Z/`) must stay readable by every released launcher.
+- In a client's config change only our own entry, byte for byte elsewhere. Refuse what cannot be edited that way.
+- Tests use a temporary home. Never run `install` against the real one.
+- A change to the wire format that an older side cannot read raises `contract.Protocol`; the hub accepts it and the one before.
+
+## Setup rules
+
+- `install.sh` and `install.ps1` only detect the platform, download, compare the SHA-256 and run. Everything else is Go.
+- Setup records each thing before it creates it, never touches what it did not create, and continues on a rerun.
+- The CA key and the Nomad management token are readable by root only. The hub service never gets the CA key.
+- **The join code is the one secret allowed on a command line**: it works once, is spent when `join` succeeds in reaching the hub and expires after 15 minutes. Nothing else secret goes into arguments.
+- Tests give setup a temporary root and fake programs. Never run `setup` or `join` for real while developing.
 
 ## Contract rules
 

@@ -1,8 +1,8 @@
-# Live test, phases 1 to 3
+# Live test
 
-Nothing below has been run. Do the [setup](../README.md#setup) first, then work down. Record what you saw beside each box; if a step differs from "Expect", stop and keep the output. Sanitize before committing any of it: no machine names, tailnet names, addresses, tokens or real Pane output.
+Nothing below has been run. Do the [setup](manual-setup.md#setup) first, then work down. Record what you saw beside each box; if a step differs from "Expect", stop and keep the output. Sanitize before committing any of it: no machine names, tailnet names, addresses, tokens or real Pane output.
 
-Placeholders beyond the [setup's](../README.md#setup):
+Placeholders beyond the [setup's](manual-setup.md#setup):
 
 | Placeholder | Meaning |
 |---|---|
@@ -77,7 +77,7 @@ Use a small Go module in a Pane worktree on a machine set up with steps 9 and 10
 
 ### Both clients
 
-- [ ] Claude Code: `/mcp` lists `pane-cluster` with `run`, `status`, `result`, `cancel`.
+- [ ] Claude Code: `/mcp` lists `cluster` with `run`, `status`, `result`, `cancel`.
 - [ ] Codex lists the same four tools, and `run` works there, which shows `env_vars` and `tool_timeout_sec` are right.
 - [ ] A lead Session and a worker Pane can each run, and neither can see the other's run: `status` on it says `NOT_FOUND: run not found`.
 - [ ] A second client credential gets the same `NOT_FOUND` for it.
@@ -118,11 +118,41 @@ Use a small Go module in a Pane worktree on a machine set up with steps 9 and 10
 
 ### Cost of idle bridges
 
-- [ ] Build and run `bridgebench` as in the README's [Benchmark](../README.md#benchmark), on the Pi, the worker and Windows (not tried there by hand). Expect a table with rows for 1 and 10 bridges in under a minute. Record it. Undo: delete `bin/bench`.
+- [ ] Build and run `bridgebench` as in the [Benchmark](manual-setup.md#benchmark), on the Pi, the worker and Windows (not tried there by hand). Expect a table with rows for 1 and 10 bridges in under a minute. Record it. Undo: delete `bin/bench`.
+
+## Phase 4: packaging and updates
+
+Needs the signing key and two published releases, `v0.1.0` and `v0.2.0` (see [Releases](manual-setup.md#releases)). Use a test client credential. Keep a copy of `~/.claude.json` and `~/.codex/config.toml` from before.
+
+- [ ] **Release workflow.** It creates a draft with six programs and `manifest.json`, and your rebuild of the same commit gives an identical manifest. Undo: delete the draft.
+- [ ] **First install,** on the Linux worker and the Windows PC: `release verify` passes, `install` asks for the token, both clients list `cluster`, a `run` works. `diff` against your copies shows only the `cluster` entry (or the old `pane-cluster` one replaced); Pane's entry and Pane's tools still work. Undo: `pane-cluster uninstall`.
+- [ ] **Install again.** No file under the [listed places](manual-setup.md#first-install) changes.
+- [ ] **Smart App Control** on the Windows PC: note whether the unsigned programs run at all.
+- [ ] **Scheduled update.** Pin `v0.2.0` with a tab running `v0.1.0`. Within the hour (`systemctl --user list-timers`, or Task Scheduler) `hosts` shows `v0.2.0`; the old tab still answers `status`, a new tab runs `v0.2.0`.
+- [ ] **Rollback.** `pane-cluster rollback`, then wait for a check: it stays on `v0.1.0`.
+- [ ] **Tampered download.** Point a pin at a wrong digest: `update` refuses and nothing changes. Undo: pin the right one.
+- [ ] **Power cut during an update** is tested only with a killed process. Try it only if you accept the risk.
+- [ ] **Hub upgrade.** With an older bridge still running, upgrade the hub: the bridge keeps working, `hosts` marks it, and `hub.db.v1.bak` exists if the schema changed.
+- [ ] **Uninstall** with a tab open keeps that version; after closing it, a second run leaves only the `*.pane-cluster.bak` files.
+
+## Two-line setup
+
+Needs a published release, with the runner image public, and machines where the setup above was **not** done: `hub` refuses a Nomad it did not install. The programs it runs are only tested against fakes, so expect to find wrong flags or output formats here.
+
+- [ ] **First line, on the Pi.** It lists what it will create and asks once, at the terminal although the script is on stdin. It ends with two lines to paste, and `sudo pane-cluster-hub doctor` shows only `ok`. `tailscale serve status` shows 443, 8091 and 44301 unchanged, and Pane still works. Note whether `nomad acl bootstrap` took the token file, and whether the Pi reached its own name on 8444 to join itself.
+- [ ] **Refusals.** With Nomad installed by hand, HTTPS off in the tailnet, or another route on 8444, it stops, says why and changes nothing.
+- [ ] **Run the first line again.** It changes nothing.
+- [ ] **Second line, on the Linux worker.** It asks for your password, offers Docker if missing, shows the memory kept for Pane, and `nomad node status` on the Pi lists the worker `ready`. After a new login, `pane-cluster doctor` shows only `ok`. A `run` passes, which shows the job pulled the image from `ghcr.io` and the container reached the Pi.
+- [ ] **A code works once** and not after 15 minutes: paste the line again, and an old one.
+- [ ] **Windows,** from the PowerShell line: it installs, offers to join as a client when the code is a worker's, and `pane-cluster doctor` works in a new window. Note what Smart App Control does.
+- [ ] **Updates** run while you are logged out on the Pi (`systemctl --user list-timers`).
+- [ ] **Certificates:** with the clock of a test hub set 11 months ahead, `doctor` warns on the Pi and the worker, a `run` reply says so, the setup line renews the hub and `invite --worker` renews the worker.
+- [ ] **Hub upgrade:** with a second release out, the setup line copies the database, the hub and jobs move to it, clients keep working, and the older line is refused.
+- [ ] **Uninstall** on the worker, then on the Pi: services, the 8444 route and the programs are gone, other routes and Docker stay, and the history and certificates stay until you say otherwise.
 
 ## Phase 3: spawn
 
-Only after both phase 1 proofs passed, and after [turning spawn on](../README.md#turning-it-on). Run from a lead Session on the Pi. Use a throwaway task and branch. Undo for the whole phase: `cancel` any run, archive the worker's proof Panes, set `enabled` to `false` and restart the hub, and `nomad job stop -namespace=pane-cluster -purge reserve-small` (and `reserve-large`).
+Only after both phase 1 proofs passed, and after [turning spawn on](manual-setup.md#turning-spawn-on). Run from a lead Session on the Pi. Use a throwaway task and branch. Undo for the whole phase: `cancel` any run, archive the worker's proof Panes, set `enabled` to `false` and restart the hub, and `nomad job stop -namespace=pane-cluster -purge reserve-small` (and `reserve-large`).
 
 - [ ] The lead's `/mcp` lists `spawn`; a worker Pane's does not. With `enabled` false, neither does.
 - [ ] `spawn` for `codex`, then for `claude`: `status` reaches `step: sent` with `host`, `pane` and `tab`, one Pane appears in **All machines** and in the Session's overview at the right commit, and the agent has the task once. A task of several lines with quotes and `%` arrives unchanged, from a lead on Linux and, if you have one, on Windows.
@@ -135,6 +165,8 @@ Only after both phase 1 proofs passed, and after [turning spawn on](../README.md
 - [ ] `nomad node drain -enable -yes NODE` under a live worker: `status` says `reservation lost`, the worker keeps running, no second job starts. `cancel` releases it and the node stays drained. Undo: `nomad node drain -disable NODE`.
 - [ ] `nomad job stop` the reservation's child under a live worker: the node turns ineligible (`nomad node status`) and turns eligible again once the worker ends. This also shows the node token is enough.
 - [ ] `tailscale down` on the worker during a run: nothing is created or closed. After `up`, the run carries on. Do the same, then `cancel`, then `spawn release` to see the operator's way out.
+
+- [ ] **On a hub that setup made,** [turn spawn on](manual-setup.md#on-a-hub-that-setup-made). `nomad node meta apply` marks the worker so that a reservation is placed there, and the mark is still in `nomad node status -verbose` after the worker reboots. Then run the setup line again, and later the line of a newer release: spawn stays on, and the drop-in's `ExecStart` still matches the new unit.
 
 Only Pane's source (v2.4.294) says the following, and `spawn` relies on each:
 
@@ -154,7 +186,7 @@ Only Pane's source (v2.4.294) says the following, and `spawn` relies on each:
 
 This lists what setup creates. **Skip anything that existed before it**, such as a Nomad already installed with its `/etc/nomad.d` and `/opt/nomad`, a `nomad.service` of your own, a clone at `~/nomad-mcp`, Docker or an image you already had.
 
-1. Each client: `claude mcp remove --scope user pane-cluster`, remove the `[mcp_servers.pane-cluster]` block from `~/.codex/config.toml`, and delete the `pane-cluster` binary (`/usr/local/bin/pane-cluster` on Linux) and the `.config/pane-cluster` folder in your home folder.
+1. Each client that used `pane-cluster install`: run `pane-cluster uninstall` (by the launcher's full path). One set up by hand: `claude mcp remove --scope user cluster`, remove the `[mcp_servers.cluster]` block from `~/.codex/config.toml`, and delete the `pane-cluster` binary (`/usr/local/bin/pane-cluster` on Linux) and the `.config/pane-cluster` folder in your home folder.
 2. Pi, for each credential: `sudo -u pane-cluster pane-cluster-hub client revoke -data /var/lib/pane-cluster-hub CLIENT_NAME`.
 3. Pi:
 

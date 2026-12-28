@@ -116,6 +116,48 @@ func TestSeveralTabsAreNotTouched(t *testing.T) {
 	}
 }
 
+// A tab that the agent in the Pane opened itself is no second candidate.
+func TestTheAgentsOwnTabsDoNotCount(t *testing.T) {
+	t.Parallel()
+	c := newCluster(t, spawnPolicy)
+	c.world.setup = true
+	p := c.bridge()
+	id := c.spawn(p, "req")
+	c.pokes(p, id, 1)
+	c.world.finishSetup()
+	c.world.set(func() {
+		c.world.panes["pane-1"].panels["0-second"] = &panelState{agent: "codex", openedBy: "panel-1"}
+	})
+	c.drive(p, id, atStep(contract.StepSent))
+	var own, other int
+	c.world.set(func() {
+		panels := c.world.panes["pane-1"].panels
+		own, other = len(panels["panel-1"].inputs), len(panels["0-second"].inputs)
+	})
+	if own != 1 || other != 0 {
+		t.Fatalf("%d tasks to the Pane's tab, %d to the other", own, other)
+	}
+}
+
+// Canceling a run does not lose why it is still waiting.
+func TestCancelKeepsTheReason(t *testing.T) {
+	t.Parallel()
+	c := newCluster(t, spawnPolicy)
+	c.world.setup = true
+	p := c.bridge()
+	id := c.spawn(p, "req")
+	c.pokes(p, id, 1)
+	c.world.finishSetup()
+	c.world.set(func() { delete(c.world.panes["pane-1"].panels, "panel-1") })
+	if s := c.pokes(p, id, 4); !strings.Contains(s.Reason, "Archive the pane") {
+		t.Fatalf("%s %q", s.State, s.Reason)
+	}
+	c.cancel(id)
+	if s := c.pokes(p, id, 4); s.State != contract.StateCanceling || !strings.Contains(s.Reason, "Archive the pane") {
+		t.Fatalf("%s %q", s.State, s.Reason)
+	}
+}
+
 // Until Pane's own tab is there, another that an agent opened is not taken for
 // it.
 func TestNoTabIsTakenDuringSetup(t *testing.T) {

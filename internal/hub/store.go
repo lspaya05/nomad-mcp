@@ -59,6 +59,9 @@ var migrations = []string{
 		UNIQUE (client_id, scope, request_id)
 	);
 	CREATE INDEX runs_by_client_state ON runs (client_id, state);`,
+	hostsMigration,
+	joinMigration,
+	certsMigration,
 	`CREATE TABLE spawns (
 		run_id         TEXT PRIMARY KEY REFERENCES runs(id),
 		agent          TEXT NOT NULL,
@@ -124,7 +127,11 @@ func OpenStore(ctx context.Context, dir string) (*Store, error) {
 	// One connection: the hub's load is small and writers never contend.
 	db.SetMaxOpenConns(1)
 	s := &Store{db: db, dir: dir}
-	if err := s.migrate(ctx); err != nil {
+	err = s.backup(ctx, path)
+	if err == nil {
+		err = s.migrate(ctx)
+	}
+	if err != nil {
 		db.Close()
 		return nil, fmt.Errorf("migrate %s: %w", path, err)
 	}

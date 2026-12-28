@@ -3,6 +3,9 @@ package contract
 const (
 	MaxWaitMS = 30000
 
+	// CertWarnDays is how long before a certificate expires everyone is told.
+	CertWarnDays = 30
+
 	MaxRequestIDBytes = 128
 	MaxNameBytes      = 64
 	MaxPaneIDBytes    = 128

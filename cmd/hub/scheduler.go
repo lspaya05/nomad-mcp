@@ -5,11 +5,14 @@ import (
 	"flag"
 	"fmt"
 	"net/url"
+	"os"
+	"time"
 
 	"github.com/lspaya05/nomad-mcp/internal/clock"
 	"github.com/lspaya05/nomad-mcp/internal/hub"
 	"github.com/lspaya05/nomad-mcp/internal/nomad"
 	"github.com/lspaya05/nomad-mcp/internal/secretfile"
+	"github.com/lspaya05/nomad-mcp/internal/system"
 )
 
 // settings connects serve to Nomad. Secrets are only ever named by file.
@@ -27,6 +30,22 @@ func (s *settings) register(f *flag.FlagSet) {
 	f.StringVar(&s.certFile, "nomad-cert", "", "client certificate for Nomad")
 	f.StringVar(&s.keyFile, "nomad-key", "", "key of the client certificate, readable only by you")
 	f.StringVar(&s.hubURL, "hub-url", "", "URL at which runners reach this hub (https)")
+}
+
+// certExpiry is when the first of the hub's certificates stops working, or zero.
+// The server's certificate is made with the client's, so it expires with it.
+func (s *settings) certExpiry() time.Time {
+	var first time.Time
+	for _, path := range []string{s.caFile, s.certFile} {
+		data, err := os.ReadFile(path)
+		if err != nil {
+			continue
+		}
+		if end, err := system.CertExpiry(data); err == nil && (first.IsZero() || end.Before(first)) {
+			first = end
+		}
+	}
+	return first
 }
 
 // newNomad checks the settings and reads the token. It does not contact Nomad.

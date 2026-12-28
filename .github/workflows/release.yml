@@ -1,0 +1,80 @@
+name: Release
+
+# Started by hand. It pushes the runner image, builds the binaries, the install
+# scripts and a manifest that names the image by digest, and creates a draft.
+# The manifest is signed offline afterwards: no signing key ever reaches GitHub.
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version to build, such as v0.1.0"
+        required: true
+        type: string
+
+permissions: {}
+
+concurrency:
+  group: release-${{ inputs.version }}
+
+env:
+  IMAGE: ghcr.io/lspaya05/pane-cluster-go-runner
+
+jobs:
+  # Each architecture is built on its own kind of machine, without emulation.
+  image:
+    strategy:
+      matrix:
+        include:
+          - { arch: amd64, runner: ubuntu-24.04 }
+          - { arch: arm64, runner: ubuntu-24.04-arm }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: write # push the runner image
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build and push
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ inputs.version }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          [[ "$VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker build -f images/go-runner/Dockerfile -t "$IMAGE:$VERSION-$ARCH" .
+          docker push "$IMAGE:$VERSION-$ARCH"
+
+  draft:
+    needs: image
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: write # create the draft release
+      packages: write # join the two images under one digest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: 1.26.12 # exact: a rebuild must give the same bytes
+          cache: false
+      - name: Build
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker buildx imagetools create -t "$IMAGE:$VERSION" "$IMAGE:$VERSION-amd64" "$IMAGE:$VERSION-arm64"
+          digest=$(docker buildx imagetools inspect "$IMAGE:$VERSION" --format '{{json .Manifest}}' | jq -er .digest)
+          go run ./cmd/release build -version "$VERSION" -runner-image "$IMAGE@$digest" -out dist
+      - name: Create the draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          gh release create "$VERSION" dist/* --draft --target "$GITHUB_SHA" --title "$VERSION" \
+            --notes "Unsigned draft. Rebuild, compare manifest.json, sign it, upload manifest.json.sig, then publish. See docs/manual-setup.md, Releases."

@@ -45,7 +45,7 @@ func TestSpawnPolicy(t *testing.T) {
 
 func TestSpawnReleaseRefusesAnUnknownRun(t *testing.T) {
 	t.Parallel()
-	err := release(context.Background(), []string{"-data", t.TempDir(), "r-none"}, io.Discard)
+	err := releaseRun(context.Background(), []string{"-data", t.TempDir(), "r-none"}, io.Discard)
 	if err == nil || !strings.Contains(err.Error(), "no run") {
 		t.Errorf("err = %v", err)
 	}

@@ -32,7 +32,14 @@ const usage = `usage:
   hub client add [-data DIR] NAME
   hub client revoke [-data DIR] NAME
   hub spawn release [-data DIR] RUN_ID
+  hub pin set [-data DIR] CLIENT VERSION MANIFEST_SHA256
+  hub pin clear [-data DIR] CLIENT
+  hub hosts [-data DIR]
   hub version
+  hub setup [-yes]
+  hub invite [-worker]
+  hub uninstall [-yes] [-delete-data]
+  hub doctor
 `
 
 func main() {
@@ -55,7 +62,17 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer, scheduler
 	case len(args) >= 2 && args[0] == "client" && (args[1] == "add" || args[1] == "revoke"):
 		err = client(ctx, args[1], args[2:], stdout, stderr)
 	case len(args) >= 2 && args[0] == "spawn" && args[1] == "release":
-		err = release(ctx, args[2:], stderr)
+		err = releaseRun(ctx, args[2:], stderr)
+	case len(args) >= 2 && args[0] == "pin" && (args[1] == "set" || args[1] == "clear"):
+		err = pin(ctx, args[1], args[2:], stderr)
+	case len(args) >= 1 && args[0] == "hosts":
+		err = hosts(ctx, args[1:], stdout, stderr)
+	case len(args) >= 1 && (args[0] == "setup" || args[0] == "invite" || args[0] == "uninstall" || args[0] == "doctor"):
+		err = manage(ctx, args[0], args[1:], stderr)
+	case len(args) >= 1 && args[0] == "cert-list":
+		err = certList(ctx, args[1:], stdout, stderr)
+	case len(args) >= 1 && args[0] == "invite-store":
+		err = inviteStore(ctx, args[1:], os.Stdin, stderr)
 	case len(args) == 1 && args[0] == "version":
 		return version.Main("hub", args, stdout, stderr)
 	default:
@@ -168,6 +185,7 @@ func serve(ctx context.Context, args []string, stderr io.Writer, scheduler sched
 	if nodes != nil {
 		h.SetNodes(nodes)
 	}
+	h.ServerCertExpiry = nomadSettings.certExpiry()
 	ctx, cancel := context.WithCancel(ctx)
 	driven := make(chan struct{})
 	go func() {

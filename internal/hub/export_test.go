@@ -36,3 +36,14 @@ func (s *Store) SetSchemaVersion(ctx context.Context, v int) error {
 func (h *Hub) Bind(ctx context.Context, runID, allocationID string) error {
 	return h.store.bind(ctx, &run{ID: runID}, allocationID)
 }
+
+// FirstMigration makes a database as the first hub did.
+var FirstMigration = migrations[0]
+
+// CopyAside backs up a database that was at version when last read.
+func (s *Store) CopyAside(ctx context.Context, path string, version int) error {
+	return s.copyAside(ctx, path, version)
+}
+
+// MainMigrations is the schema of the hub before spawn.
+var MainMigrations = migrations[:4]

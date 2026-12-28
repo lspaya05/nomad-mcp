@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
@@ -149,6 +150,7 @@ func (c *HTTPClient) do(ctx context.Context, route, path string, body io.Reader,
 	req.ContentLength = size
 	req.Header.Set(contract.HeaderAuthorization, contract.BearerPrefix+c.token)
 	req.Header.Set(contract.HeaderScope, string(c.scope))
+	req.Header.Set(contract.HeaderProtocol, strconv.Itoa(contract.Protocol))
 	if contentType != "" {
 		req.Header.Set(contract.HeaderContentType, contentType)
 	}

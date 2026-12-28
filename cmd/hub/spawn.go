@@ -41,7 +41,7 @@ func newNodes(s settings, tokenFile string, policy hub.Policy) (hub.Nodes, error
 }
 
 // release is the operator's way out for a worker that cannot be reached.
-func release(ctx context.Context, args []string, stderr io.Writer) error {
+func releaseRun(ctx context.Context, args []string, stderr io.Writer) error {
 	f := flag.NewFlagSet("spawn release", flag.ContinueOnError)
 	dir, err := flags(f, args, stderr)
 	if err != nil {

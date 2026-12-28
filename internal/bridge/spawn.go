@@ -55,7 +55,7 @@ type Spawner struct {
 	wg       sync.WaitGroup
 	mu       sync.Mutex
 	watching map[string]bool
-	noted    map[string]string // the note last sent for each run
+	noted    map[string]string // the run's state and note, as last sent
 }
 
 // NewSpawner returns a Spawner with its own holder ID.
@@ -294,20 +294,21 @@ func (w *worker) update(ctx context.Context, u contract.UpdateRequest) error {
 		// A step without a note leaves the hub's note as it was.
 		if u.Note != "" || (u.Step == contract.StepUnclaimed && u.End == "") {
 			w.mu.Lock()
-			w.noted[w.claim.RunID] = u.Note
+			w.noted[w.claim.RunID] = string(claim.State) + " " + u.Note
 			w.mu.Unlock()
 		}
 	}
 	return err
 }
 
-// note says on the hub why a run is waiting. It is sent only when it changes.
+// note says on the hub why a run is waiting. It is sent only when it or the
+// run's state changes: the hub drops the reason of a run that is canceled.
 func (w *worker) note(ctx context.Context, note string) error {
 	note = contract.OneLine(note, contract.MaxReasonBytes)
 	w.mu.Lock()
 	old, ok := w.noted[w.claim.RunID]
 	w.mu.Unlock()
-	if ok && old == note {
+	if ok && old == string(w.claim.State)+" "+note {
 		return nil
 	}
 	return w.update(ctx, contract.UpdateRequest{Note: note})

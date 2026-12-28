@@ -183,20 +183,22 @@ func TestPowerShellScript(t *testing.T) {
 		t.Fatal(err)
 	}
 	script := render(program)["install.ps1"]
+	// A script that does not parse leaves PowerShell's exit code at 0, so what
+	// counts is what ran and why not.
 	for name, c := range map[string]struct {
 		script, served []byte
-		want           string
+		want, says     string
 	}{
-		"complete":          {script, program, "join CODE"},
-		"wrong hash":        {script, append(program[:len(program):len(program)], 0), ""},
-		"cut-off file":      {script, program[:len(program)/2], ""},
-		"cut-off script":    {script[:len(script)/2], program, ""},
-		"without the brace": {script[:len(script)-len("} @args\n")], program, ""},
+		"complete":          {script, program, "join CODE", ""},
+		"wrong hash":        {script, append(program[:len(program):len(program)], 0), "", "does not match its SHA-256"},
+		"cut-off file":      {script, program[:len(program)/2], "", "does not match its SHA-256"},
+		"cut-off script":    {script[:len(script)/2], program, "", "ParseException"},
+		"without the brace": {script[:len(script)-len("} @args\n")], program, "", "ParseException"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			got, out, err := powershell(t, c.script, c.served)
-			if got != c.want || (err == nil) != (c.want != "") {
+			if got != c.want || c.want != "" && err != nil || !strings.Contains(out, c.says) {
 				t.Fatalf("ran %q, %v:\n%s", got, err, out)
 			}
 		})

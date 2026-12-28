@@ -113,16 +113,29 @@ export NOMAD_ADDR=https://127.0.0.1:4646
 export NOMAD_CACERT=$HOME/nomad-ca/nomad-agent-ca.pem
 export NOMAD_CLIENT_CERT=$HOME/nomad-ca/global-cli-nomad.pem
 export NOMAD_CLIENT_KEY=$HOME/nomad-ca/global-cli-nomad-key.pem
-[ -f $HOME/nomad-ca/bootstrap.txt ] && export NOMAD_TOKEN=$(awk '/^Secret ID/ {print $4}' $HOME/nomad-ca/bootstrap.txt)
 EOF
 . ~/nomad-ca/env.sh
 (umask 077 && nomad acl bootstrap > ~/nomad-ca/bootstrap.txt)
-. ~/nomad-ca/env.sh
+cat ~/nomad-ca/bootstrap.txt
 ```
 
-`bootstrap.txt` holds the management token. Run `. ~/nomad-ca/env.sh` in any later shell on the Pi that uses `nomad`.
+The `Secret ID` shown is the management token, which can do anything to the cluster. **Store it in your password manager now**, then delete the file and clear the screen, so that nothing running as you on the Pi, agents included, finds it later:
+
+```sh
+rm ~/nomad-ca/bootstrap.txt && clear
+```
+
+**Give the token to a shell** with this line, run on its own (pasted with other lines, it would take the next one as the token). Paste the token at the prompt; it is not shown and does not reach the shell history:
+
+```sh
+read -rsp 'Nomad management token: ' NOMAD_TOKEN && export NOMAD_TOKEN && echo
+```
+
+Any later shell on the Pi that uses `nomad` needs `. ~/nomad-ca/env.sh` and then that line. `unset NOMAD_TOKEN` or close the shell when you are done.
 
 ### 5. Namespace and policy (Pi)
+
+In the shell that has the management token (step 4):
 
 ```sh
 cd ~/nomad-mcp
@@ -169,11 +182,17 @@ The last command prints `127.0.0.1:5000/pane-cluster/go-runner@sha256:DIGEST`. N
 sudo docker run --rm --entrypoint nslookup 127.0.0.1:5000/pane-cluster/go-runner PI_NAME.TAILNET.ts.net   # (root)
 ```
 
-It should print an address starting with `100.`. If it does not, Docker is probably using your upstream DNS servers in place of Tailscale's (common with systemd-resolved). Add `"dns": ["100.100.100.100"]` to the object in `/etc/docker/daemon.json` (create the file as `{"dns": ["100.100.100.100"]}` if there is none), run `sudo systemctl restart docker` and check again **(root)**. This fix is untested; undo it by removing that key and restarting Docker.
+It should print an address starting with `100.` **under `Name:`**. The `Server:` and `Address:` lines at the top are the DNS server asked, not the answer. If there is none, Docker is probably using your upstream DNS servers in place of Tailscale's (common with systemd-resolved). Add `"dns": ["100.100.100.100"]` to the object in `/etc/docker/daemon.json` (create the file as `{"dns": ["100.100.100.100"]}` if there is none), run `sudo systemctl restart docker` and check again **(root)**. This fix is untested. Know three effects first:
 
-5. On the Pi, `nomad node status` should show the worker as `ready`.
+- Restarting Docker stops the containers running on the worker; those without a restart policy stay stopped.
+- The setting changes DNS for every container on the worker that does not set its own, not only test runs.
+- If the file already had a `dns` key, note its value before you change it: undoing means putting that back, and removing the key only if you added it. Restart Docker after either.
+
+5. On the Pi, in a shell with the management token (step 4), `nomad node status` should show the worker as `ready`.
 
 ### 7. Register the jobs (Pi)
+
+In a shell with the management token (step 4):
 
 ```sh
 cd ~/nomad-mcp && . ~/nomad-ca/env.sh
@@ -223,19 +242,24 @@ Being on the tailnet is never enough. Each machine that runs a bridge gets its o
 For the bridge on the Pi itself:
 
 ```sh
-(umask 077 && mkdir -p ~/.config/pane-cluster && sudo -u pane-cluster pane-cluster-hub client add \
-  -data /var/lib/pane-cluster-hub CLIENT_NAME > ~/.config/pane-cluster/token)   # (root)
+(umask 077; f=~/.config/pane-cluster/token; mkdir -p ~/.config/pane-cluster
+ if [ -e "$f" ]; then echo "$f exists and is left as it is"
+ elif t=$(sudo -u pane-cluster pane-cluster-hub client add -data /var/lib/pane-cluster-hub CLIENT_NAME); then
+   printf '%s\n' "$t" > "$f"
+ fi)   # (root)
 ```
+
+Neither this nor the commands below replace a token file. To change a credential, delete the file first and use a new `CLIENT_NAME`.
 
 For another machine, run `sudo -u pane-cluster pane-cluster-hub client add -data /var/lib/pane-cluster-hub CLIENT_NAME` on the Pi **(root)**. It prints the token once. Save it on that machine, readable only by you:
 
 ```sh
-(umask 077 && mkdir -p ~/.config/pane-cluster && cat > ~/.config/pane-cluster/token)   # Linux: paste, Enter, Ctrl+D
+(umask 077; set -C; mkdir -p ~/.config/pane-cluster && cat > ~/.config/pane-cluster/token)   # Linux: paste, Enter, Ctrl+D
 ```
 
 ```powershell
 $dir = "$env:USERPROFILE\.config\pane-cluster"; New-Item -ItemType Directory -Force $dir | Out-Null
-Set-Content "$dir\token" (Read-Host "token") -Encoding ascii     # paste, Enter
+if (-not (Test-Path "$dir\token")) { Set-Content "$dir\token" (Read-Host "token") -Encoding ascii }     # paste, Enter
 icacls "$dir\token" /inheritance:r /grant:r "$($env:USERNAME):F"
 ```
 
@@ -260,7 +284,7 @@ $dir = "$env:USERPROFILE\.config\pane-cluster"
 claude mcp add --scope user pane-cluster '--' "$dir\pane-cluster.exe" bridge --hub https://PI_NAME.TAILNET.ts.net:8444 --credential-file "$dir\token"
 ```
 
-Codex passes only the variables it is told to. Add [deploy/codex-config.toml](deploy/codex-config.toml) to `~/.codex/config.toml` and set the name and both paths; its `env_vars` list is `PANE_ORCHESTRATION_SESSION_ID`, `PANE_SESSION_ID`, `PANE_PANEL_ID`, `PANE_SESSION_DIR`, `PANE_WORKSPACE_PATH` and `PANE_RUNPANE_BIN`.
+Codex passes only the variables it is told to. Add [deploy/codex-config.toml](deploy/codex-config.toml) to `~/.codex/config.toml` and set the name and both paths. Keep the paths in single quotes: in double quotes a Windows path is invalid TOML, and Codex then loads none of the file. Its `env_vars` list is `PANE_ORCHESTRATION_SESSION_ID`, `PANE_SESSION_ID`, `PANE_PANEL_ID`, `PANE_SESSION_DIR`, `PANE_WORKSPACE_PATH` and `PANE_RUNPANE_BIN`.
 
 The bridge runs only inside Pane: a run belongs to the client credential plus the lead Session, or the Pane of a worker.
 

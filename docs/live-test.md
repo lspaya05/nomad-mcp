@@ -15,7 +15,7 @@ Placeholders beyond the [setup's](../README.md#setup):
 | `CHILD` | a job ID such as `go-large/dispatch-...`, from `nomad job status -namespace=pane-cluster go-large` |
 | `ALLOC` | an allocation ID, from `nomad job status -namespace=pane-cluster CHILD` |
 
-`nomad` commands run on the Pi, in `~/nomad-mcp`, after `. ~/nomad-ca/env.sh` (setup step 4). `docker` commands run on the worker, with `sudo`.
+`nomad` commands run on the Pi, in `~/nomad-mcp`, after `. ~/nomad-ca/env.sh` and with the management token read into the shell (setup step 4). `docker` commands run on the worker, with `sudo`.
 
 ## Before you start
 
@@ -124,6 +124,8 @@ Use a small Go module in a Pane worktree on a machine set up with steps 9 and 10
 
 **Deleting `~/nomad-ca` and the hub's data directory cannot be undone.**
 
+This lists what setup creates. **Skip anything that existed before it**, such as a Nomad already installed with its `/etc/nomad.d` and `/opt/nomad`, a `nomad.service` of your own, a clone at `~/nomad-mcp`, Docker or an image you already had.
+
 1. Each client: `claude mcp remove --scope user pane-cluster`, remove the `[mcp_servers.pane-cluster]` block from `~/.codex/config.toml`, and delete the `pane-cluster` binary (`/usr/local/bin/pane-cluster` on Linux) and the `.config/pane-cluster` folder in your home folder.
 2. Pi, for each credential: `sudo -u pane-cluster pane-cluster-hub client revoke -data /var/lib/pane-cluster-hub CLIENT_NAME`.
 3. Pi:
@@ -149,7 +151,9 @@ sudo rm /usr/local/bin/nomad
 sudo docker rm -fv pane-cluster-registry        # -v removes its stored images too
 sudo docker network rm pane-registry
 sudo docker image rm -f $(sudo docker images -q 127.0.0.1:5000/pane-cluster/go-runner)
+sudo docker image rm registry:3.1.5@sha256:b16f50434f3fc0f545c4b340b166b0d80f229c027859729bff1407396d006586
+sudo docker image rm golang:1.26.12-alpine@sha256:4d2cf55d41880773be5cf6ad35fbdd53d3555d44e476a7892594482eac973bbe   # "No such image" is fine
 rm -rf ~/nomad-mcp
 ```
 
-If you added the `dns` key to `/etc/docker/daemon.json`, remove it and restart Docker. Docker itself and `unzip` stay.
+If you changed `dns` in `/etc/docker/daemon.json`, put the file back as it was and restart Docker (setup step 6 says what that does). Docker, `unzip` and the build cache stay; `sudo docker builder prune` clears the cache, other builds' included. Delete the management token from your password manager.

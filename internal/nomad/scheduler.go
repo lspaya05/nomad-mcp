@@ -19,7 +19,8 @@ import (
 var _ hub.Scheduler = (*Scheduler)(nil)
 
 const (
-	namespace = "pane-cluster"
+	// DefaultNamespace is the one jobs/ uses.
+	DefaultNamespace = "pane-cluster"
 
 	// The metadata of a child job. None of it is secret.
 	metaRunID  = "run_id"
@@ -36,6 +37,8 @@ const (
 type Config struct {
 	Address string // for example https://127.0.0.1:4646
 	Token   string // the token with jobs/pane-cluster.policy.hcl
+	// Namespace holds the jobs; empty means DefaultNamespace.
+	Namespace string
 	// TLS holds the files for mTLS. Verification cannot be turned off.
 	CACert, ClientCert, ClientKey string
 	HubURL                        string // where runners reach the hub
@@ -44,9 +47,10 @@ type Config struct {
 
 // Scheduler talks to Nomad.
 type Scheduler struct {
-	client *api.Client
-	hubURL string
-	keys   *keySet
+	client    *api.Client
+	namespace string
+	hubURL    string
+	keys      *keySet
 }
 
 // New returns a Scheduler. It does not contact Nomad.
@@ -54,23 +58,27 @@ func New(c Config) (*Scheduler, error) {
 	if c.Address == "" || c.HubURL == "" || c.Clock == nil {
 		return nil, errors.New("nomad: address, hub URL and clock are required")
 	}
+	if c.Namespace == "" {
+		c.Namespace = DefaultNamespace
+	}
 	cfg := api.DefaultConfig()
 	// DefaultConfig reads NOMAD_ variables. Only what the hub was given counts.
-	cfg.Address, cfg.SecretID, cfg.Namespace, cfg.Region, cfg.HttpAuth = c.Address, c.Token, namespace, "", nil
+	cfg.Address, cfg.SecretID, cfg.Namespace, cfg.Region, cfg.HttpAuth = c.Address, c.Token, c.Namespace, "", nil
 	cfg.TLSConfig = &api.TLSConfig{CACert: c.CACert, ClientCert: c.ClientCert, ClientKey: c.ClientKey}
 	client, err := api.NewClient(cfg)
 	if err != nil {
 		return nil, fmt.Errorf("nomad: %w", err)
 	}
-	return &Scheduler{client: client, hubURL: c.HubURL, keys: newKeySet(client, c.Clock)}, nil
+	return &Scheduler{client: client, namespace: c.Namespace, hubURL: c.HubURL, keys: newKeySet(client, c.Namespace, c.Clock)}, nil
 }
 
+// The client carries the namespace, so these only add the context.
 func query(ctx context.Context) *api.QueryOptions {
-	return (&api.QueryOptions{Namespace: namespace}).WithContext(ctx)
+	return (&api.QueryOptions{}).WithContext(ctx)
 }
 
 func write(ctx context.Context) *api.WriteOptions {
-	return (&api.WriteOptions{Namespace: namespace}).WithContext(ctx)
+	return (&api.WriteOptions{}).WithContext(ctx)
 }
 
 // Dispatch starts the child job "<template>-<profile>/dispatch-...".

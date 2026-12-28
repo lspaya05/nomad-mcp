@@ -296,7 +296,7 @@ func TestIsSecret(t *testing.T) {
 		".git-credentials": true, ".htpasswd": true, "credentials.json": true, "id_rsa": true, "id_dsa": true,
 		"id_ecdsa": true, "id_ed25519": true, ".pgpass": true, "kubeconfig": true, "d/service-account.json": true,
 		"a.pem": true, "a.key": true, "a.p12": true, "a.pfx": true, "a.jks": true, "a.keystore": true,
-		"a.kdbx": true, "a.ppk": true, "prod.env": true, "deploy/secrets.env": true, "terraform.tfvars": true,
+		"a.kdbx": true, "a.ppk": true, "prod.env": true, "deploy/secrets.env": true, "terraform.tfvars": true, "prod.auto.tfvars.json": true,
 		"terraform.tfstate": true, "terraform.tfstate.backup": true, ".env.local": true, "Prod.ENV": true,
 		".ssh/config": true, "home/.aws/x": true, ".gnupg/pubring": true,
 		".docker/config.json": true, "ci/.docker/config.json": true, ".kube/config": true, "x/.Kube/Config": true,

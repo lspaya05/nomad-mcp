@@ -375,7 +375,8 @@ func TestProveDoesNotLaunchAgainUnderAnotherSpelling(t *testing.T) {
 			}
 			change(&cfg)
 			err := bridge.Prove(t.Context(), cfg)
-			if err == nil || !strings.Contains(err.Error(), "--machine box --repo app (pane pane-1)") || !strings.Contains(err.Error(), ".json") {
+			if err == nil || !strings.HasPrefix(err.Error(), "archive that pane and delete the record file ") ||
+				!strings.Contains(err.Error(), "--machine box --repo app (pane pane-1)") || !strings.Contains(err.Error(), ".json") {
 				t.Errorf("err = %v", err)
 			}
 			if p.count("panes create") != 1 {

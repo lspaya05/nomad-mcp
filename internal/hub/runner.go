@@ -53,7 +53,13 @@ func (h *Hub) runnerRun(ctx context.Context, runID, allocationID string) (run, e
 		if err == nil {
 			o, err = h.look(ctx, child)
 		}
+		// The token was issued, so an allocation exists. Until the scheduler shows
+		// it, the answer for an unfinished run is "try again", not a refusal.
+		unsure := !row.State.Terminal() &&
+			(errors.Is(err, ErrChildNotFound) && row.ChildID == "" || err == nil && o.AllocationID == "")
 		switch {
+		case unsure:
+			return run{}, errSchedulerUnavailable
 		case errors.Is(err, ErrChildNotFound):
 			return run{}, contract.NotFound()
 		case err != nil:

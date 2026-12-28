@@ -23,9 +23,13 @@ type Hub struct {
 	// files serializes snapshot writes with cleanup.
 	files sync.Mutex
 
+	// slots bounds the sent runs that are driven at once.
+	slots chan struct{}
+
 	mu      sync.Mutex
 	changed chan struct{} // closed and replaced when a run changes state
 	locks   map[string]*runLock
+	driving map[string]bool // runs a step was started for
 
 	// crash lets tests abandon the driver where a real crash would.
 	crash func(point string) bool
@@ -43,6 +47,8 @@ func New(store *Store, policy Policy, scheduler Scheduler, c clock.Clock, log *s
 		wake:    make(chan struct{}, 1),
 		changed: make(chan struct{}),
 		locks:   map[string]*runLock{},
+		driving: map[string]bool{},
+		slots:   make(chan struct{}, parallelRuns),
 		crash:   func(string) bool { return false },
 	}
 }
@@ -53,11 +59,13 @@ const (
 )
 
 // Run reconciles every unfinished run at once and then periodically, and removes
-// old files, until ctx ends.
+// old files, until ctx ends. It returns once every step it started has ended.
 func (h *Hub) Run(ctx context.Context) {
+	var steps sync.WaitGroup
+	defer steps.Wait()
 	nextCleanup := h.clock.Now()
 	for {
-		h.Reconcile(ctx)
+		h.reconcile(ctx, &steps)
 		if !h.clock.Now().Before(nextCleanup) {
 			if err := h.Cleanup(ctx); err != nil && ctx.Err() == nil {
 				h.log.Error("cleanup failed", "err", err)

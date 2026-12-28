@@ -311,8 +311,8 @@ func (p *prover) find(ctx context.Context, name, file string, data []byte) (crea
 		if record.Item != nil && record.Item.PaneID != "" {
 			launched = " (pane " + record.Item.PaneID + ")"
 		}
-		return createItem{}, fmt.Errorf("this proof was already launched with --machine %s --repo %s%s; use those, or archive that pane and delete %s",
-			record.Machine, record.Repo, launched, file)
+		return createItem{}, fmt.Errorf("archive that pane and delete the record file %s to launch again, or rerun as before: this proof was already launched with --machine %s --repo %s%s",
+			file, record.Machine, record.Repo, launched)
 	}
 	panes, err := p.panes(ctx, "find")
 	if err != nil {

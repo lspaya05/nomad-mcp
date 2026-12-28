@@ -1,0 +1,31 @@
+# /etc/systemd/system/pane-cluster-hub.service on the Pi.
+# Replace PI_NAME.TAILNET.ts.net with the Pi's tailnet DNS name.
+[Unit]
+Description=Pane Cluster hub
+Wants=network-online.target
+After=network-online.target nomad.service
+
+[Service]
+User=pane-cluster
+Group=pane-cluster
+StateDirectory=pane-cluster-hub
+StateDirectoryMode=0700
+ExecStart=/usr/local/bin/pane-cluster-hub serve \
+  -data /var/lib/pane-cluster-hub \
+  -listen 127.0.0.1:8780 \
+  -hub-url https://PI_NAME.TAILNET.ts.net:8444 \
+  -nomad-addr https://127.0.0.1:4646 \
+  -nomad-namespace pane-cluster \
+  -nomad-token-file /etc/pane-cluster-hub/nomad.token \
+  -nomad-ca /etc/pane-cluster-hub/ca.pem \
+  -nomad-cert /etc/pane-cluster-hub/cli.pem \
+  -nomad-key /etc/pane-cluster-hub/cli-key.pem
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

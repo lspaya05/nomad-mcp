@@ -17,7 +17,7 @@ import (
 	"github.com/lspaya05/nomad-mcp/internal/hub"
 )
 
-func fakeScheduler() (hub.Scheduler, error) { return fakes.NewScheduler(), nil }
+func fakeScheduler(settings) (hub.Scheduler, error) { return fakes.NewScheduler(), nil }
 
 func runCommand(t *testing.T, args ...string) (code int, stdout, stderr string) {
 	t.Helper()
@@ -66,17 +66,6 @@ func writePolicy(t *testing.T, dir string) {
 	policy := `{"templates":["go"],"profiles":["small"],"max_concurrent_per_client":1,"max_queued":1}`
 	if err := os.WriteFile(filepath.Join(dir, "policy.json"), []byte(policy), 0o600); err != nil {
 		t.Fatal(err)
-	}
-}
-
-func TestServeWithoutSchedulerFails(t *testing.T) {
-	t.Parallel()
-	dir := t.TempDir()
-	writePolicy(t, dir)
-	var stderr strings.Builder
-	if code := run(t.Context(), []string{"serve", "-data", dir}, io.Discard, &stderr, newScheduler); code != 1 ||
-		!strings.Contains(stderr.String(), "no scheduler") {
-		t.Fatalf("serve = %d %q", code, stderr.String())
 	}
 }
 

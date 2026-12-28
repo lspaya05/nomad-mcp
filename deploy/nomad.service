@@ -1,0 +1,21 @@
+# /etc/systemd/system/nomad.service, on the Pi and on the worker.
+# The agent binds its tailnet address, so it starts after Tailscale and retries.
+# On the worker it must run as root (the Docker driver and cgroups). On the Pi
+# you may add User=nomad, owning /opt/nomad/data and the TLS key.
+[Unit]
+Description=Nomad
+Wants=network-online.target
+After=network-online.target tailscaled.service
+
+[Service]
+ExecStart=/usr/local/bin/nomad agent -config /etc/nomad.d/nomad.hcl
+ExecReload=/bin/kill -HUP $MAINPID
+KillMode=process
+KillSignal=SIGINT
+LimitNOFILE=65536
+Restart=on-failure
+RestartSec=5
+TasksMax=infinity
+
+[Install]
+WantedBy=multi-user.target

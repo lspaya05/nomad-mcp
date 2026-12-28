@@ -1,0 +1,9 @@
+{
+  "templates": ["go"],
+  "profiles": ["small", "large"],
+  "max_concurrent_per_client": 2,
+  "max_queued": 20,
+  "retention": "168h",
+  "max_snapshots_per_client": 50,
+  "max_snapshot_bytes_per_client": 1073741824
+}

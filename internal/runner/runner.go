@@ -265,7 +265,9 @@ func (r *run) upload(ctx context.Context, result contract.RunnerResult, junit []
 	}
 	last, cancelLast := context.WithTimeout(ctx, resultPhase.limit)
 	defer cancelLast()
-	if err := r.do(last, resultPhase, http.MethodPut, contract.RunnerResultPath(r.RunID), contract.ContentTypeJSON, body, nil); err != nil {
+	err = r.do(last, resultPhase, http.MethodPut, contract.RunnerResultPath(r.RunID), contract.ContentTypeJSON, body, nil)
+	// A result that had to be sent again and finds the run finished was delivered.
+	if err != nil && !errors.Is(err, errResent) {
 		return errors.Join(append(lost, fmt.Errorf("upload result: %w", err))...)
 	}
 	for _, err := range lost {

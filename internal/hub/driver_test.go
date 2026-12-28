@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"runtime"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -471,17 +473,71 @@ func TestRunReconcilesAtStartupAndPeriodically(t *testing.T) {
 	}()
 	defer func() { cancel(); <-done }()
 
-	await := func(waits int) {
-		t.Helper()
-		if err := e.clock.AwaitWaiters(ctx, waits); err != nil {
-			t.Fatal(err)
-		}
+	if err := e.clock.AwaitWaiters(ctx, 1); err != nil { // the loop is up
+		t.Fatal(err)
 	}
-	await(1) // the startup pass is over
-	e.wantState(id, contract.StateRunning)
+	e.runUntil(id, contract.StateRunning)
 
 	e.sched.Exit("child-1", "")
-	e.clock.Advance(3 * time.Second)
-	await(1)
-	e.wantState(id, contract.StateInfraError)
+	e.runUntil(id, contract.StateInfraError)
+}
+
+// runUntil lets a running Hub.Run pass its ticks until a run has the state.
+func (e *env) runUntil(id string, want contract.State) {
+	e.t.Helper()
+	deadline, cancel := context.WithTimeout(e.t.Context(), 10*time.Second) // only a failing test gets there
+	defer cancel()
+	for e.stateOf(id) != want {
+		if deadline.Err() != nil {
+			e.t.Fatalf("run %s is %s, want %s", id, e.stateOf(id), want)
+		}
+		e.clock.Advance(3 * time.Second)
+		runtime.Gosched()
+	}
+}
+
+// A scheduler call that hangs holds up only its own run, and that run is not
+// driven a second time meanwhile.
+func TestHangingCallHoldsUpOneRun(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t)
+	stuck := e.submit("stuck").RunID
+	other := e.submit("other").RunID
+	var looks atomic.Int32
+	release := make(chan struct{})
+	seen := make(chan struct{}, 1)
+	e.sched.onObserve = func(_ context.Context, childID string, _ *hub.Observation) {
+		if childID == "child-1" {
+			looks.Add(1)
+			<-release
+			return
+		}
+		select {
+		case seen <- struct{}{}:
+		default:
+		}
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second) // only a failing test gets there
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		e.hub.Run(ctx)
+	}()
+	<-seen // the first pass looked at the other run, and saw it running
+	// More ticks than runs that may be driven at once.
+	for range 20 {
+		if err := e.clock.AwaitWaiters(ctx, 1); err != nil {
+			t.Fatal("the loop stopped ticking")
+		}
+		e.clock.Advance(3 * time.Second)
+	}
+	e.sched.Exit("child-2", "")
+	e.runUntil(other, contract.StateInfraError)
+	if n := looks.Load(); n != 1 {
+		t.Errorf("the stuck run was looked at %d times", n)
+	}
+	cancel()
+	close(release)
+	<-done // Run waits for the step it left running
+	e.wantState(stuck, contract.StateRunning)
 }

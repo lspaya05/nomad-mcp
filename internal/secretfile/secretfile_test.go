@@ -1,4 +1,4 @@
-package bridge
+package secretfile
 
 import (
 	"os"
@@ -7,7 +7,7 @@ import (
 	"testing"
 )
 
-func TestReadCredential(t *testing.T) {
+func TestReadToken(t *testing.T) {
 	t.Parallel()
 	for name, tc := range map[string]struct {
 		content, want string
@@ -28,7 +28,7 @@ func TestReadCredential(t *testing.T) {
 				t.Fatal(err)
 			}
 			setAccess(t, path, tc.share)
-			got, err := ReadCredential(path)
+			got, err := ReadToken(path)
 			if got != tc.want || (err == nil) != (tc.want != "") {
 				t.Errorf("got %d bytes, err %v", len(got), err)
 			}
@@ -38,7 +38,7 @@ func TestReadCredential(t *testing.T) {
 		})
 	}
 	for name, path := range map[string]string{"missing": filepath.Join(t.TempDir(), "none"), "folder": t.TempDir(), "unset": ""} {
-		if _, err := ReadCredential(path); err == nil {
+		if _, err := ReadToken(path); err == nil {
 			t.Errorf("%s was accepted", name)
 		}
 	}

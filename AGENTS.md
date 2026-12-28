@@ -9,16 +9,26 @@ This repository is public. Never commit personal emails, machine names, tailnet 
 | Path | Contents |
 |---|---|
 | `cmd/pane-cluster` | Bridge binary |
-| `cmd/hub` | Hub binary |
+| `cmd/hub` | Hub binary; connects it to Nomad |
+| `cmd/runner` | Program inside the runner image |
+| `cmd/bridgebench` | Measures idle bridges |
 | `internal/contract` | Wire types, run states, limits, validation, HTTP routes, reply text |
 | `internal/bridge` | MCP side; defines `HubClient`, which it consumes |
 | `internal/hub` | Server side; defines `Scheduler`, which it consumes |
+| `internal/nomad` | Implements `hub.Scheduler` |
+| `internal/runner` | Downloads a snapshot, tests it, uploads the result |
+| `internal/secretfile` | Reads secrets from files only their user can read |
 | `internal/clock` | `Clock` interface and the system clock |
 | `internal/fakes` | In-memory `Scheduler`, `HubClient` and `Clock` for tests |
 | `internal/version` | Build version and the `version` command |
 | `internal/archtest` | Tests for the dependency rules below |
+| `internal/e2e` | The whole flow in one process, with a fake Nomad and a fake `go` |
+| `jobs/` | Go job template and the hub's Nomad ACL policy |
+| `images/go-runner` | Runner image |
+| `deploy/` | Example configs for the Pi, the worker and Codex |
+| `docs/live-test.md` | What is still to be proved on real machines |
 
-Planned: `internal/nomad` (implements `hub.Scheduler`), `cmd/runner`, `jobs/`, `images/`.
+`spawn` is not built until the phase 1 proof (`pane-cluster prove`) passes.
 
 ## Dependency rules
 
@@ -37,6 +47,14 @@ Planned: `internal/nomad` (implements `hub.Scheduler`), `cmd/runner`, `jobs/`, `
 - Snapshots belong to the client that uploaded them. Submitting a digest that this client did not upload is `SNAPSHOT_MISSING`.
 - After a dispatch error other than `ErrDispatchRejected`, call `FindChild` before anything else.
 - Send reply text from the `Render*` functions as the only content item, with no structured copy.
+
+## Scheduling rules
+
+- A run is bound to the first allocation seen for it. Any other is refused, also a replacement of the same child, so tests run once.
+- A forgotten child confirms an exit only if it was stopped and never had an allocation.
+- Nomad's `job_gc_threshold` must stay at 4h or more: the hub redispatches an uncertain run only within 30 minutes.
+- Job IDs are `<template>-<profile>`. The template is `go`.
+- Secrets reach a program in files, never in arguments or job metadata.
 
 ## Commands
 

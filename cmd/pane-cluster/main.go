@@ -20,6 +20,7 @@ import (
 	"github.com/lspaya05/nomad-mcp/internal/bridge"
 	"github.com/lspaya05/nomad-mcp/internal/clock"
 	"github.com/lspaya05/nomad-mcp/internal/contract"
+	"github.com/lspaya05/nomad-mcp/internal/secretfile"
 	"github.com/lspaya05/nomad-mcp/internal/version"
 )
 
@@ -86,7 +87,7 @@ func serve(ctx context.Context, args []string, stderr io.Writer) error {
 	if err != nil {
 		return err
 	}
-	token, err := bridge.ReadCredential(*credential)
+	token, err := secretfile.ReadToken(*credential)
 	if err != nil {
 		return err
 	}

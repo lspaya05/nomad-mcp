@@ -56,4 +56,4 @@ CI runs all of these in parallel jobs, with tests on Linux and Windows.
 
 - Table-driven, with `t.Parallel()`. Offline. No sleeps: use `fakes.Clock` with `AwaitWaiters` and `Advance`.
 - `internal/fakes` imports `internal/hub` and `internal/bridge`, so tests there that use fakes must be in package `hub_test` or `bridge_test`.
-- Go 1.25 language level. Every new dependency needs a reason in its PR.
+- Go 1.26 language level. Every new dependency needs a reason in its PR.

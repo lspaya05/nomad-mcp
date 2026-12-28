@@ -12,6 +12,10 @@ import (
 
 const maxTokenBytes = 4096
 
+// windowsRemedy is what to run for a file others can read on Windows. It is
+// written for PowerShell, which does not expand %USERNAME%.
+const windowsRemedy = `run this in PowerShell: icacls <file> /inheritance:r /grant:r "$($env:USERNAME):F"`
+
 // Check rejects a path that is not a regular file that only its user can read.
 // Errors name the file and never its content.
 func Check(path string) error {

@@ -19,22 +19,34 @@ Tested code has ordinary network access from the worker, your tailnet included. 
 
 ## Setup
 
-Placeholders: `PI_TAILNET_IP` and `WORKER_TAILNET_IP` (`tailscale ip -4`), `PI_NAME.TAILNET.ts.net` (the Pi's DNS name in `tailscale status --json`). Keep real names out of this repository.
-
-Steps marked **(root)** need `sudo`.
+[Removing everything](docs/live-test.md#removing-everything) undoes all of it. Steps that need root use `sudo` and are marked **(root)**.
 
 The Pi is ARM64 Debian 13. Tailscale already serves ports 443, 8091 and 44301 there; this uses 8444 and leaves those alone. Its memory cgroup controller is off, which is fine for a server and not for a worker.
 
-### 1. Build
+Placeholders, to replace in commands and config files. Keep real values out of this repository.
 
-On any machine with Go 1.26, from this repository:
+| Placeholder | Meaning |
+|---|---|
+| `PI_TAILNET_IP`, `WORKER_TAILNET_IP` | `tailscale ip -4` on each machine |
+| `PI_NAME.TAILNET.ts.net` | the Pi's DNS name, from `tailscale status --json` (MagicDNS on) |
+| `PI`, `WORKER` | how you reach each machine with `ssh` and `scp`, such as `user@name` |
+| `GOSSIP_KEY` | made in step 4 |
+| `DIGEST` | the runner image's digest, printed in step 6 |
+| `CLIENT_NAME` | your name for one bridge's credential, made in step 9 |
+
+### 1. Get the code and build
+
+On the Pi and on the worker, clone this repository to `~/nomad-mcp` (`git clone https://github.com/lspaya05/nomad-mcp ~/nomad-mcp && mkdir ~/nomad-mcp/bin`). The configs and job files come from there.
+
+On a machine with Go 1.26, in a clone of this repository:
 
 ```sh
-CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -o bin/pane-cluster-hub ./cmd/hub
-CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -o bin/pane-cluster ./cmd/pane-cluster
+CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -o bin/arm64/pane-cluster-hub ./cmd/hub
+CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -o bin/arm64/pane-cluster ./cmd/pane-cluster
+CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -o bin/amd64/pane-cluster ./cmd/pane-cluster
+scp bin/arm64/pane-cluster-hub bin/arm64/pane-cluster PI:nomad-mcp/bin/
+scp bin/amd64/pane-cluster WORKER:nomad-mcp/bin/     # an ARM64 worker takes bin/arm64/pane-cluster
 ```
-
-Copy both to the Pi, with the `jobs/` and `deploy/` folders.
 
 ### 2. Install Nomad 2.1.1 (Pi and worker)
 
@@ -43,11 +55,15 @@ ARCH=arm64   # amd64 on an x86 worker
 curl -fsSLO https://releases.hashicorp.com/nomad/2.1.1/nomad_2.1.1_linux_$ARCH.zip
 curl -fsSLO https://releases.hashicorp.com/nomad/2.1.1/nomad_2.1.1_SHA256SUMS
 sha256sum --ignore-missing -c nomad_2.1.1_SHA256SUMS
-sudo unzip nomad_2.1.1_linux_$ARCH.zip nomad -d /usr/local/bin           # (root)
-sudo install -d -m 755 /etc/nomad.d/tls && sudo install -d -m 700 /opt/nomad/data   # (root)
+sudo apt-get install -y unzip                                                        # (root)
+sudo unzip nomad_2.1.1_linux_$ARCH.zip nomad -d /usr/local/bin                       # (root)
+sudo install -d -m 755 /etc/nomad.d/tls && sudo install -d -m 700 /opt/nomad/data    # (root)
+rm nomad_2.1.1_linux_$ARCH.zip nomad_2.1.1_SHA256SUMS
 ```
 
-### 3. Certificates (on the Pi)
+### 3. Certificates
+
+On the Pi:
 
 ```sh
 (umask 077 && mkdir ~/nomad-ca) && cd ~/nomad-ca
@@ -57,31 +73,59 @@ nomad tls cert create -client -region global
 nomad tls cert create -cli -region global
 sudo install -m 644 nomad-agent-ca.pem global-server-nomad.pem /etc/nomad.d/tls/   # (root)
 sudo install -m 600 global-server-nomad-key.pem /etc/nomad.d/tls/                  # (root)
+scp nomad-agent-ca.pem global-client-nomad.pem global-client-nomad-key.pem WORKER:
 ```
 
-Copy `nomad-agent-ca.pem`, `global-client-nomad.pem` and `global-client-nomad-key.pem` to the worker's `/etc/nomad.d/tls/` over an encrypted channel (for example `tailscale file cp`), with mode 600 for the key **(root)**. The CA key never leaves `~/nomad-ca`.
+Then on the worker, in the home folder:
+
+```sh
+sudo install -m 644 nomad-agent-ca.pem global-client-nomad.pem /etc/nomad.d/tls/   # (root)
+sudo install -m 600 global-client-nomad-key.pem /etc/nomad.d/tls/                  # (root)
+rm nomad-agent-ca.pem global-client-nomad.pem global-client-nomad-key.pem
+```
+
+The CA key never leaves `~/nomad-ca`.
+
+**These certificates stop working after 365 days** (the CA after 5 years), and then nothing connects. `openssl x509 -enddate -noout -in ~/nomad-ca/global-server-nomad.pem` shows when. To reissue, on the Pi keep the CA, remove the rest and make them again:
+
+```sh
+cd ~/nomad-ca && rm global-*-nomad.pem global-*-nomad-key.pem
+```
+
+Then repeat the three `cert create` commands and the copy commands above, the `cli.pem` and `cli-key.pem` installs of step 8, and run `sudo systemctl restart nomad` on both machines and `sudo systemctl restart pane-cluster-hub` on the Pi **(root)**.
 
 ### 4. Nomad server (Pi)
 
-1. Put [deploy/nomad-server.hcl](deploy/nomad-server.hcl) at `/etc/nomad.d/nomad.hcl`, mode 600, and fill in the address and a gossip key from `nomad operator gossip keyring generate` **(root)**.
-2. Put [deploy/nomad.service](deploy/nomad.service) at `/etc/systemd/system/nomad.service`, then `sudo systemctl daemon-reload && sudo systemctl enable --now nomad` **(root)**.
-3. Bootstrap ACLs, once. In a shell you keep for the rest of the Pi setup:
-
 ```sh
-cd ~/nomad-ca
-export NOMAD_ADDR=https://127.0.0.1:4646 NOMAD_CACERT=$PWD/nomad-agent-ca.pem \
-  NOMAD_CLIENT_CERT=$PWD/global-cli-nomad.pem NOMAD_CLIENT_KEY=$PWD/global-cli-nomad-key.pem
-(umask 077 && nomad acl bootstrap > bootstrap.txt)
-export NOMAD_TOKEN=$(awk '/^Secret ID/ {print $4}' bootstrap.txt)
+cd ~/nomad-mcp
+nomad operator gossip keyring generate                                    # this is GOSSIP_KEY
+sudo install -m 600 deploy/nomad-server.hcl /etc/nomad.d/nomad.hcl        # (root)
+sudoedit /etc/nomad.d/nomad.hcl                                           # fill in PI_TAILNET_IP and GOSSIP_KEY (root)
+sudo install -m 644 deploy/nomad.service /etc/systemd/system/             # (root)
+sudo systemctl daemon-reload && sudo systemctl enable --now nomad         # (root)
 ```
 
-`bootstrap.txt` holds the management token. Move it somewhere safe when you are done.
+Bootstrap ACLs, once:
+
+```sh
+cat > ~/nomad-ca/env.sh <<'EOF'
+export NOMAD_ADDR=https://127.0.0.1:4646
+export NOMAD_CACERT=$HOME/nomad-ca/nomad-agent-ca.pem
+export NOMAD_CLIENT_CERT=$HOME/nomad-ca/global-cli-nomad.pem
+export NOMAD_CLIENT_KEY=$HOME/nomad-ca/global-cli-nomad-key.pem
+[ -f $HOME/nomad-ca/bootstrap.txt ] && export NOMAD_TOKEN=$(awk '/^Secret ID/ {print $4}' $HOME/nomad-ca/bootstrap.txt)
+EOF
+. ~/nomad-ca/env.sh
+(umask 077 && nomad acl bootstrap > ~/nomad-ca/bootstrap.txt)
+. ~/nomad-ca/env.sh
+```
+
+`bootstrap.txt` holds the management token. Run `. ~/nomad-ca/env.sh` in any later shell on the Pi that uses `nomad`.
 
 ### 5. Namespace and policy (Pi)
 
-From the folder that holds `jobs/`:
-
 ```sh
+cd ~/nomad-mcp
 nomad namespace apply pane-cluster
 nomad acl policy apply pane-cluster-hub jobs/pane-cluster.policy.hcl
 (umask 077 && nomad acl token create -name=pane-cluster-hub -policy=pane-cluster-hub -type=client \
@@ -95,26 +139,44 @@ The name `pane-cluster` is fixed in `jobs/`. `-nomad-namespace` changes it for t
 The worker needs the memory cgroup controller: `grep -w memory /sys/fs/cgroup/cgroup.controllers`.
 
 1. Install Docker Engine from Docker's or your distribution's packages **(root)**.
-2. Put [deploy/nomad-client.hcl](deploy/nomad-client.hcl) at `/etc/nomad.d/nomad.hcl` and fill in both addresses **(root)**. `client.reserved` keeps memory free for Pane: Nomad places jobs only in what is left. The `large` profile asks for 16384 MB, so with 8192 reserved the worker needs more than 24 GB of RAM.
-3. Install [deploy/nomad.service](deploy/nomad.service) and `sudo systemctl enable --now nomad` **(root)**.
-4. In a clone of this repository, build the image into a registry that only this machine can reach. The job names its image by digest, which needs a registry; nothing is published.
+2. Configure and start the Nomad client. `client.reserved` in the file keeps memory free for Pane: Nomad places jobs only in what is left. The `large` profile asks for 16384 MB, so with 8192 reserved the worker needs more than 24 GB of RAM.
 
 ```sh
-docker run -d --restart=always --name pane-cluster-registry -p 127.0.0.1:5000:5000 registry:2   # (root)
-docker build -f images/go-runner/Dockerfile -t 127.0.0.1:5000/pane-cluster/go-runner .          # (root)
-docker push 127.0.0.1:5000/pane-cluster/go-runner                                               # (root)
-docker image inspect --format '{{index .RepoDigests 0}}' 127.0.0.1:5000/pane-cluster/go-runner  # (root)
+cd ~/nomad-mcp
+sudo install -m 600 deploy/nomad-client.hcl /etc/nomad.d/nomad.hcl        # (root)
+sudoedit /etc/nomad.d/nomad.hcl                                           # PI_TAILNET_IP, WORKER_TAILNET_IP (root)
+sudo install -m 644 deploy/nomad.service /etc/systemd/system/             # (root)
+sudo systemctl daemon-reload && sudo systemctl enable --now nomad         # (root)
 ```
 
-The last command prints `127.0.0.1:5000/pane-cluster/go-runner@sha256:...`. Docker commands need root unless your user is in the `docker` group, which amounts to the same.
+3. Build the image into a local registry. The job names its image by digest, which needs a registry; nothing is published. The registry has no password, so it listens on the worker's loopback and sits on its own Docker network, away from the one job containers use.
 
-On the Pi, `nomad node status` should show the worker as `ready`.
+```sh
+sudo docker network create pane-registry                                                        # (root)
+sudo docker run -d --restart=always --name pane-cluster-registry --network pane-registry \
+  -p 127.0.0.1:5000:5000 \
+  registry:3.1.5@sha256:b16f50434f3fc0f545c4b340b166b0d80f229c027859729bff1407396d006586        # (root)
+sudo docker build -f images/go-runner/Dockerfile -t 127.0.0.1:5000/pane-cluster/go-runner .     # (root)
+sudo docker push 127.0.0.1:5000/pane-cluster/go-runner                                          # (root)
+sudo docker image inspect --format '{{index .RepoDigests 0}}' 127.0.0.1:5000/pane-cluster/go-runner  # (root)
+```
+
+The last command prints `127.0.0.1:5000/pane-cluster/go-runner@sha256:DIGEST`. Note the digest.
+
+4. Check that a container can resolve the Pi's name, which the runner needs:
+
+```sh
+sudo docker run --rm --entrypoint nslookup 127.0.0.1:5000/pane-cluster/go-runner PI_NAME.TAILNET.ts.net   # (root)
+```
+
+It should print an address starting with `100.`. If it does not, Docker is probably using your upstream DNS servers in place of Tailscale's (common with systemd-resolved). Add `"dns": ["100.100.100.100"]` to the object in `/etc/docker/daemon.json` (create the file as `{"dns": ["100.100.100.100"]}` if there is none), run `sudo systemctl restart docker` and check again **(root)**. This fix is untested; undo it by removing that key and restarting Docker.
+
+5. On the Pi, `nomad node status` should show the worker as `ready`.
 
 ### 7. Register the jobs (Pi)
 
-With the management token from step 4 and the digest from step 6:
-
 ```sh
+cd ~/nomad-mcp && . ~/nomad-ca/env.sh
 IMAGE='127.0.0.1:5000/pane-cluster/go-runner@sha256:DIGEST'
 nomad job run -var profile=small -var image="$IMAGE" jobs/go.nomad.hcl
 nomad job run -var profile=large -var image="$IMAGE" jobs/go.nomad.hcl
@@ -126,33 +188,29 @@ Run these again after you rebuild the image.
 ### 8. Hub (Pi)
 
 ```sh
+cd ~/nomad-mcp
 sudo useradd --system --no-create-home --shell /usr/sbin/nologin pane-cluster                 # (root)
 sudo install -m 755 bin/pane-cluster-hub /usr/local/bin/                                      # (root)
 sudo install -d -m 755 /etc/pane-cluster-hub                                                  # (root)
-cd ~/nomad-ca
-sudo install -o pane-cluster -m 600 hub.token /etc/pane-cluster-hub/nomad.token               # (root)
-sudo install -m 644 nomad-agent-ca.pem /etc/pane-cluster-hub/ca.pem                           # (root)
-sudo install -m 644 global-cli-nomad.pem /etc/pane-cluster-hub/cli.pem                        # (root)
-sudo install -o pane-cluster -m 600 global-cli-nomad-key.pem /etc/pane-cluster-hub/cli-key.pem   # (root)
-cd -
+sudo install -o pane-cluster -m 600 ~/nomad-ca/hub.token /etc/pane-cluster-hub/nomad.token    # (root)
+sudo install -m 644 ~/nomad-ca/nomad-agent-ca.pem /etc/pane-cluster-hub/ca.pem                # (root)
+sudo install -m 644 ~/nomad-ca/global-cli-nomad.pem /etc/pane-cluster-hub/cli.pem             # (root)
+sudo install -o pane-cluster -m 600 ~/nomad-ca/global-cli-nomad-key.pem /etc/pane-cluster-hub/cli-key.pem   # (root)
+rm ~/nomad-ca/hub.token
 sudo install -d -o pane-cluster -g pane-cluster -m 700 /var/lib/pane-cluster-hub              # (root)
 sudo install -o pane-cluster -m 600 deploy/policy.json /var/lib/pane-cluster-hub/policy.json  # (root)
-rm ~/nomad-ca/hub.token
-```
-
-Put [deploy/pane-cluster-hub.service](deploy/pane-cluster-hub.service) at `/etc/systemd/system/`, set the tailnet name in it, then **(root)**:
-
-```sh
-sudo systemctl daemon-reload && sudo systemctl enable --now pane-cluster-hub
+sudo install -m 644 deploy/pane-cluster-hub.service /etc/systemd/system/                      # (root)
+sudoedit /etc/systemd/system/pane-cluster-hub.service      # set PI_NAME.TAILNET.ts.net (root)
+sudo systemctl daemon-reload && sudo systemctl enable --now pane-cluster-hub                  # (root)
 journalctl -u pane-cluster-hub -n 20      # msg=listening addr=127.0.0.1:8780
 ```
 
 The hub refuses to start and names the setting when one is missing, or when the token or key can be read by others. It takes no secret as an argument.
 
-Publish it on the tailnet only **(root)**:
+Publish it on the tailnet only:
 
 ```sh
-sudo tailscale serve --bg --https=8444 http://127.0.0.1:8780
+sudo tailscale serve --bg --https=8444 http://127.0.0.1:8780   # (root)
 tailscale serve status      # 443, 8091 and 44301 are unchanged
 ```
 
@@ -160,26 +218,49 @@ Undo with `sudo tailscale serve --https=8444 off`. Do not use `tailscale serve r
 
 ### 9. One credential per client
 
-Being on the tailnet is never enough. On the Pi, once for each machine that runs a bridge, with a name of lowercase letters, digits and `-` **(root)**:
+Being on the tailnet is never enough. Each machine that runs a bridge gets its own credential, with a `CLIENT_NAME` of lowercase letters, digits and `-`. A name is never reused, and `client revoke` also cancels the client's runs.
+
+For the bridge on the Pi itself:
 
 ```sh
-sudo -u pane-cluster pane-cluster-hub client add -data /var/lib/pane-cluster-hub CLIENT_NAME
+(umask 077 && mkdir -p ~/.config/pane-cluster && sudo -u pane-cluster pane-cluster-hub client add \
+  -data /var/lib/pane-cluster-hub CLIENT_NAME > ~/.config/pane-cluster/token)   # (root)
 ```
 
-It prints the token once. Save it on that machine in a file only you can read: `chmod 600 FILE`, or on Windows `icacls FILE /inheritance:r /grant:r "%USERNAME%:F"`. A name is never reused. `client revoke` also cancels the client's runs.
+For another machine, run `sudo -u pane-cluster pane-cluster-hub client add -data /var/lib/pane-cluster-hub CLIENT_NAME` on the Pi **(root)**. It prints the token once. Save it on that machine, readable only by you:
+
+```sh
+(umask 077 && mkdir -p ~/.config/pane-cluster && cat > ~/.config/pane-cluster/token)   # Linux: paste, Enter, Ctrl+D
+```
+
+```powershell
+$dir = "$env:USERPROFILE\.config\pane-cluster"; New-Item -ItemType Directory -Force $dir | Out-Null
+Set-Content "$dir\token" (Read-Host "token") -Encoding ascii     # paste, Enter
+icacls "$dir\token" /inheritance:r /grant:r "$($env:USERNAME):F"
+```
 
 ### 10. Register the bridge
 
-Install `pane-cluster` where the agent runs (on the Pi: `sudo install -m 755 bin/pane-cluster /usr/local/bin/` **(root)**).
+On each machine where an agent runs, put the binary in place.
+
+- Pi and Linux worker: `cd ~/nomad-mcp && sudo install -m 755 bin/pane-cluster /usr/local/bin/` **(root)**
+- Windows: in a clone of this repository, `go build -o "$env:USERPROFILE\.config\pane-cluster\pane-cluster.exe" ./cmd/pane-cluster`
 
 Claude Code, which passes its whole environment on:
 
 ```sh
 claude mcp add --scope user pane-cluster -- /usr/local/bin/pane-cluster bridge \
-  --hub https://PI_NAME.TAILNET.ts.net:8444 --credential-file /home/USER/.config/pane-cluster/token
+  --hub https://PI_NAME.TAILNET.ts.net:8444 --credential-file "$HOME/.config/pane-cluster/token"
 ```
 
-Codex passes only the variables it is told to. Add [deploy/codex-config.toml](deploy/codex-config.toml) to `~/.codex/config.toml`; its `env_vars` list is `PANE_ORCHESTRATION_SESSION_ID`, `PANE_SESSION_ID`, `PANE_PANEL_ID`, `PANE_SESSION_DIR`, `PANE_WORKSPACE_PATH` and `PANE_RUNPANE_BIN`.
+On Windows, in PowerShell (the quotes around `--` keep PowerShell from taking it):
+
+```powershell
+$dir = "$env:USERPROFILE\.config\pane-cluster"
+claude mcp add --scope user pane-cluster '--' "$dir\pane-cluster.exe" bridge --hub https://PI_NAME.TAILNET.ts.net:8444 --credential-file "$dir\token"
+```
+
+Codex passes only the variables it is told to. Add [deploy/codex-config.toml](deploy/codex-config.toml) to `~/.codex/config.toml` and set the name and both paths; its `env_vars` list is `PANE_ORCHESTRATION_SESSION_ID`, `PANE_SESSION_ID`, `PANE_PANEL_ID`, `PANE_SESSION_DIR`, `PANE_WORKSPACE_PATH` and `PANE_RUNPANE_BIN`.
 
 The bridge runs only inside Pane: a run belongs to the client credential plus the lead Session, or the Pane of a worker.
 
@@ -193,14 +274,14 @@ The bridge runs only inside Pane: a run belongs to the client credential plus th
 
 ## Benchmark
 
-Memory, startup time and idle CPU of 1 and 10 idle bridges, in under a minute, on Linux or Windows:
+Memory, startup time and idle CPU of 1 and 10 idle bridges, in under a minute, on Linux or Windows. With Go, in a clone of this repository:
 
 ```sh
-go build -o bin/ ./cmd/pane-cluster ./cmd/bridgebench
-bin/bridgebench -bridge bin/pane-cluster            # -n 1 for one bridge only
+go build -o bin/bench/ ./cmd/pane-cluster ./cmd/bridgebench
+bin/bench/bridgebench -bridge bin/bench/pane-cluster        # -n 1 for one bridge only
 ```
 
-On Windows add `.exe` to the two binaries. Memory is the resident size, so it counts the shared binary pages in every process.
+On Windows add `.exe` to the two binaries. For a Linux machine without Go, build with `GOOS` and `GOARCH` set as in step 1 and copy both files over. Memory is the resident size, so it counts the shared binary pages in every process.
 
 ## Development
 

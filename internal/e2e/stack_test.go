@@ -112,7 +112,7 @@ func newStack(t *testing.T) *stack {
 		t.Fatal(err)
 	}
 	s := &stack{t: t, ctx: ctx, dir: t.TempDir(), clock: clock, nomad: newNomad(t, clock), policy: policy}
-	s.server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	serve := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		h := *s.handler.Load()
 		if strings.HasSuffix(r.URL.Path, "/result") && r.Method == http.MethodPut {
 			s.resultUploads.Add(1)
@@ -122,7 +122,11 @@ func newStack(t *testing.T) *stack {
 			}
 		}
 		h.ServeHTTP(w, r)
-	}))
+	})
+	// The server and its timeouts are the ones "hub serve" uses.
+	s.server = httptest.NewUnstartedServer(serve)
+	s.server.Config = hub.NewServer("", serve)
+	s.server.Start()
 	s.boot()
 	t.Cleanup(func() { s.store.Close() })
 	t.Cleanup(s.server.Close) // before the store closes

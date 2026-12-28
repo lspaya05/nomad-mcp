@@ -43,3 +43,11 @@ func TestReadToken(t *testing.T) {
 		}
 	}
 }
+
+// %USERNAME% is literal in PowerShell, where the command then fails.
+func TestWindowsRemedyWorksInPowerShell(t *testing.T) {
+	t.Parallel()
+	if !strings.Contains(windowsRemedy, `"$($env:USERNAME):F"`) || strings.Contains(windowsRemedy, "%") {
+		t.Errorf("remedy = %s", windowsRemedy)
+	}
+}

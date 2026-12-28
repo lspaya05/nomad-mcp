@@ -1,6 +1,7 @@
 package e2e_test
 
 import (
+	"context"
 	"regexp"
 	"strings"
 	"testing"
@@ -66,6 +67,49 @@ func TestVerdicts(t *testing.T) {
 			}
 		})
 	}
+}
+
+// The hub's own loop, not the test, carries the runs forward.
+func TestRunLoopDrivesTheRuns(t *testing.T) {
+	t.Parallel()
+	s := newStack(t)
+	a := s.agent(s.client("alice"), lead, worktree(t, "pass"))
+	ctx, cancel := context.WithCancel(s.ctx)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		s.hub.Run(ctx)
+	}()
+	defer func() { cancel(); <-done }()
+	// await lets the loop tick until the status shows the state.
+	await := func(id string, state contract.State) {
+		t.Helper()
+		for {
+			if err := s.clock.AwaitWaiters(ctx, 1); err != nil {
+				t.Fatalf("the run never became %s", state)
+			}
+			text, _ := a.call(contract.ToolStatus, obj{"run_id": id})
+			if strings.HasPrefix(text, "run "+id+" "+string(state)+" ") {
+				return
+			}
+			s.clock.Advance(3 * time.Second)
+		}
+	}
+
+	id, _ := a.run("passes")
+	j := s.nomad.child(t, id)
+	alloc := s.nomad.place(j)
+	await(id, contract.StateRunning)
+	if err := <-s.start(j, alloc, false).done; err != nil {
+		t.Fatal(err)
+	}
+	await(id, contract.StatePassed)
+
+	id, _ = a.run("crashes")
+	alloc = s.nomad.place(s.nomad.child(t, id))
+	await(id, contract.StateRunning)
+	s.nomad.set(alloc, "failed", 1)
+	await(id, contract.StateInfraError)
 }
 
 // A runner that dies without a result is told apart from failing tests.

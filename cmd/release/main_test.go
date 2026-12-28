@@ -48,8 +48,22 @@ func TestSignAndVerify(t *testing.T) {
 	if code != 0 || !strings.Contains(out, "v1.0.0 "+release.Digest(manifest)) {
 		t.Fatal(code, out, errOut)
 	}
-	if code, out, errOut := release1("verify", "-dir", dir, "-public-key", public); code != 0 || !strings.HasPrefix(out, "verified v1.0.0") {
+	if code, out, errOut := release1("verify", "-dir", dir, "-public-key", public); code != 0 || !strings.Contains(out, "verified v1.0.0") || !strings.Contains(out, "checked pane-cluster_linux_arm64") {
 		t.Fatal(code, out, errOut)
+	}
+	if !strings.Contains(out, "checked pane-cluster_linux_arm64\n") {
+		t.Errorf("sign did not name what it checked: %q", out)
+	}
+	// A second download under another name is not passed over.
+	extra := filepath.Join(dir, "pane-cluster_linux_arm64 (1)")
+	if err := os.WriteFile(extra, []byte("unchecked"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if code, out, errOut := release1("verify", "-dir", dir, "-public-key", public); code != 1 || !strings.Contains(errOut, "(1)") {
+		t.Error("verified a folder with an unlisted program", code, out, errOut)
+	}
+	if err := os.Remove(extra); err != nil {
+		t.Fatal(err)
 	}
 	// A program that does not match is neither verified nor signed.
 	if err := os.WriteFile(program, []byte("changed"), 0o600); err != nil {

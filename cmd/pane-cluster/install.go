@@ -43,12 +43,20 @@ func launch(args []string, stderr io.Writer) (code int, launched bool) {
 }
 
 // runChild runs the target with this process's streams and returns its exit code.
-// The child gets the console's Ctrl+C itself.
-func runChild(target string, args []string) (int, error) {
+// The child gets the console's Ctrl+C itself. tie binds the child to this
+// process.
+func runChild(target string, args []string, tie func(*os.Process) error) (int, error) {
 	signal.Ignore(os.Interrupt)
 	cmd := exec.Command(target, args...)
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
-	err := cmd.Run()
+	if err := cmd.Start(); err != nil {
+		return 0, err
+	}
+	// The child runs either way; without the tie it ends when its stdin does.
+	if err := tie(cmd.Process); err != nil {
+		fmt.Fprintln(os.Stderr, "pane-cluster: the program may outlive this launcher:", err)
+	}
+	err := cmd.Wait()
 	var exit *exec.ExitError
 	if errors.As(err, &exit) {
 		return exit.ExitCode(), nil

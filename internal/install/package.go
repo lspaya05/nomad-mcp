@@ -136,6 +136,35 @@ func verifyFile(ctx context.Context, src source, file release.File) error {
 	return file.Copy(io.Discard, r)
 }
 
+// openPackage reads and checks the release in dir. That is a folder of release
+// files, or an installed version, whose program is stored under another name: so
+// that install can be run again through the launcher.
+func (e *Env) openPackage(ctx context.Context, dir string) (source, *verified, error) {
+	version := filepath.Base(dir)
+	if contract.ValidateVersion(version) == nil && sameDir(dir, e.versionDir(version)) {
+		v, err := e.intact(version)
+		if err != nil {
+			return nil, nil, err
+		}
+		installed := dirSource(dir)
+		return func(ctx context.Context, name string) (io.ReadCloser, error) {
+			if name == v.file.Name {
+				name = e.exe()
+			}
+			return installed(ctx, name)
+		}, v, nil
+	}
+	src := dirSource(dir)
+	v, err := e.open(ctx, src, "")
+	return src, v, err
+}
+
+func sameDir(a, b string) bool {
+	x, errX := os.Stat(a)
+	y, errY := os.Stat(b)
+	return errX == nil && errY == nil && os.SameFile(x, y)
+}
+
 // compatible checks that the hub speaks the release's protocol.
 func compatible(v *verified, pin contract.PinResponse) error {
 	if v.Protocol < pin.MinProtocol || v.Protocol > pin.Protocol {

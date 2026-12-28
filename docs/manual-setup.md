@@ -316,6 +316,8 @@ To run nothing that you have not verified, skip the scripts. First do [step 9](#
 go run ./cmd/release verify -dir FOLDER -public-key PUBLIC_KEY
 ```
 
+It prints `checked NAME` for each program: the one you are about to run must be among them.
+
 Then, in that folder:
 
 ```sh

@@ -35,6 +35,7 @@ func elevate(ctx context.Context, args []string) error {
 // manage runs setup, invite, uninstall and doctor, which need root on a Linux
 // machine.
 func manage(ctx context.Context, verb string, args []string, stderr io.Writer) error {
+	openUmask()
 	f := flag.NewFlagSet(verb, flag.ContinueOnError)
 	f.SetOutput(stderr)
 	var yes, worker, deleteData bool
@@ -116,4 +117,23 @@ func inviteStore(ctx context.Context, args []string, stdin io.Reader, stderr io.
 	}
 	defer store.Close()
 	return store.AddInvite(ctx, v, time.Now())
+}
+
+// certList prints the workers' certificates for `doctor`, as the hub's user.
+func certList(ctx context.Context, args []string, stdout, stderr io.Writer) error {
+	f := flag.NewFlagSet("cert-list", flag.ContinueOnError)
+	dir, err := flags(f, args, stderr)
+	if err != nil {
+		return err
+	}
+	store, err := hub.OpenStore(ctx, dir)
+	if err != nil {
+		return err
+	}
+	defer store.Close()
+	certs, err := store.Certificates(ctx, time.Now())
+	if err != nil {
+		return err
+	}
+	return json.NewEncoder(stdout).Encode(certs)
 }

@@ -66,6 +66,8 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer, scheduler
 		err = hosts(ctx, args[1:], stdout, stderr)
 	case len(args) >= 1 && (args[0] == "setup" || args[0] == "invite" || args[0] == "uninstall" || args[0] == "doctor"):
 		err = manage(ctx, args[0], args[1:], stderr)
+	case len(args) >= 1 && args[0] == "cert-list":
+		err = certList(ctx, args[1:], stdout, stderr)
 	case len(args) >= 1 && args[0] == "invite-store":
 		err = inviteStore(ctx, args[1:], os.Stdin, stderr)
 	case len(args) == 1 && args[0] == "version":
@@ -172,6 +174,7 @@ func serve(ctx context.Context, args []string, stderr io.Writer, scheduler sched
 
 	log := slog.New(slog.NewTextHandler(stderr, nil))
 	h := hub.New(store, policy, sched, clock.System{}, log)
+	h.ServerCertExpiry = nomadSettings.certExpiry()
 	ctx, cancel := context.WithCancel(ctx)
 	driven := make(chan struct{})
 	go func() {

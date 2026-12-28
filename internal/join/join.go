@@ -1,5 +1,7 @@
 // Package join turns a computer into a client or a worker of the cluster with
-// the code that the hub printed, and removes it again.
+// the code that the hub printed, and removes it again. It follows the ownership
+// rule of package hubsetup: what it did not write or add, it never overwrites or
+// deletes.
 package join
 
 import (
@@ -28,6 +30,10 @@ type Client struct {
 	Install *install.Env
 	Version string // of this program
 	Self    string // this program
+	// PathKey is the key under HKEY_CURRENT_USER that holds the user's Path;
+	// tests use one of their own.
+	PathKey string
+	Now     func() time.Time // nil: time.Now
 }
 
 // state is what join added beside what install records.
@@ -107,7 +113,8 @@ func (c *Client) Join(ctx context.Context, text string) error {
 	if goos != "linux" && goos != "windows" {
 		return fmt.Errorf("there is no build for %s", goos)
 	}
-	if _, err := c.M.Tailscale(ctx); err != nil {
+	tailnet, err := c.M.Tailscale(ctx)
+	if err != nil {
 		return err
 	}
 	owns, err := c.Install.OwnsToken()
@@ -140,7 +147,7 @@ func (c *Client) Join(ctx context.Context, text string) error {
 	}
 
 	if !resumed {
-		if bundle, err = c.redeem(ctx, code); err != nil {
+		if bundle, err = c.redeem(ctx, code, tailnet.Name); err != nil {
 			return err
 		}
 		if err := c.writePending(text, bundle); err != nil {
@@ -154,11 +161,11 @@ func (c *Client) Join(ctx context.Context, text string) error {
 }
 
 // redeem spends the code for the bundle sealed under it.
-func (c *Client) redeem(ctx context.Context, code invite.Code) (invite.Bundle, error) {
+func (c *Client) redeem(ctx context.Context, code invite.Code, host string) (invite.Bundle, error) {
 	var none invite.Bundle
 	ctx, cancel := context.WithTimeout(ctx, time.Minute)
 	defer cancel()
-	body, err := json.Marshal(contract.JoinRequest{ID: code.ID()})
+	body, err := json.Marshal(contract.JoinRequest{ID: code.ID(), Host: host})
 	if err != nil {
 		return none, err
 	}
@@ -209,12 +216,6 @@ func (c *Client) redeem(ctx context.Context, code invite.Code) (invite.Bundle, e
 }
 
 func (c *Client) apply(ctx context.Context, b invite.Bundle, rel *install.Release, worker bool, plan workerPlan) error {
-	// A token that pane-cluster stored before is replaced by the new one.
-	if data, err := secretfile.ReadToken(c.Install.TokenFile()); err == nil && data != b.Token {
-		if err := os.Remove(c.Install.TokenFile()); err != nil {
-			return err
-		}
-	}
 	dir, err := os.MkdirTemp("", "pane-cluster-package-")
 	if err != nil {
 		return err
@@ -223,13 +224,16 @@ func (c *Client) apply(ctx context.Context, b invite.Bundle, rel *install.Releas
 	if _, err := rel.Package(ctx, dir); err != nil {
 		return err
 	}
-	err = c.Install.Install(ctx, install.Options{Hub: b.Hub, Package: dir, Schedule: true,
-		Token: func() (string, error) { return b.Token, nil }})
+	// Written before the install: it shows that join, not a person, made it, also
+	// when the install stops half way.
+	st, err := c.readState()
 	if err != nil {
 		return err
 	}
-	st, err := c.readState()
-	if err != nil {
+	if err := c.writeState(st); err != nil {
+		return err
+	}
+	if err := c.install(ctx, b, dir); err != nil {
 		return err
 	}
 	if err := c.onPath(ctx, &st); err != nil {
@@ -237,9 +241,11 @@ func (c *Client) apply(ctx context.Context, b invite.Bundle, rel *install.Releas
 	}
 	if worker {
 		st.Worker = true
-		if err := c.writeState(st); err != nil {
-			return err
-		}
+	}
+	if err := c.writeState(st); err != nil {
+		return err
+	}
+	if worker {
 		if err := c.setUpWorker(ctx, b, plan); err != nil {
 			return err
 		}
@@ -255,18 +261,34 @@ func (c *Client) apply(ctx context.Context, b invite.Bundle, rel *install.Releas
 	return nil
 }
 
+// install places the bridge. A token that pane-cluster stored before is replaced
+// by the new one, and put back if the install fails.
+func (c *Client) install(ctx context.Context, b invite.Bundle, dir string) (err error) {
+	path := c.Install.TokenFile()
+	if old, readErr := secretfile.ReadToken(path); readErr == nil && old != b.Token {
+		if err := os.Remove(path); err != nil {
+			return err
+		}
+		defer func() {
+			if err == nil {
+				return
+			}
+			if removed := os.Remove(path); removed != nil && !errors.Is(removed, fs.ErrNotExist) {
+				err = errors.Join(err, removed)
+				return
+			}
+			err = errors.Join(err, secretfile.Write(path, []byte(old+"\n")))
+		}()
+	}
+	return c.Install.Install(ctx, install.Options{Hub: b.Hub, Package: dir, Schedule: true,
+		Token: func() (string, error) { return b.Token, nil }})
+}
+
 // onPath lets the person type pane-cluster.
 func (c *Client) onPath(ctx context.Context, st *state) error {
 	launcher := c.Install.Launcher()
 	if c.Install.GOOS == "windows" {
-		dir := filepath.Dir(launcher)
-		// The directory is passed in a variable, so no character of it is read as code.
-		_, err := c.M.Cmd(ctx, system.Cmd{Name: "powershell", Env: []string{"PANE_CLUSTER_BIN=" + dir}, Args: []string{"-NoProfile", "-Command", addToPath}})
-		if err != nil {
-			return err
-		}
-		st.Path = dir
-		return c.writeState(*st)
+		return c.addToPath(ctx, st, filepath.Dir(launcher))
 	}
 	link := filepath.Join(c.Install.Home, ".local", "bin", "pane-cluster")
 	if target, err := os.Readlink(link); err == nil && target == launcher {
@@ -286,13 +308,6 @@ func (c *Client) onPath(ctx context.Context, st *state) error {
 	return os.Symlink(launcher, link)
 }
 
-const (
-	addToPath = `$d=$env:PANE_CLUSTER_BIN; $p=[Environment]::GetEnvironmentVariable('Path','User'); ` +
-		`if(($p -split ';') -notcontains $d){[Environment]::SetEnvironmentVariable('Path',(@($p,$d)|Where-Object{$_}) -join ';','User')}`
-	removeFromPath = `$d=$env:PANE_CLUSTER_BIN; $p=[Environment]::GetEnvironmentVariable('Path','User'); ` +
-		`[Environment]::SetEnvironmentVariable('Path',(($p -split ';')|Where-Object{$_ -and $_ -ne $d}) -join ';','User')`
-)
-
 // Uninstall removes the worker, the PATH entry and the bridge.
 func (c *Client) Uninstall(ctx context.Context) error {
 	st, err := c.readState()
@@ -300,8 +315,11 @@ func (c *Client) Uninstall(ctx context.Context) error {
 		return err
 	}
 	if st.Worker {
-		if err := c.asRoot(ctx, c.M.Path(workerProgram), "worker-remove"); err != nil {
-			return err
+		// A setup that stopped before it copied the program made nothing else.
+		if c.M.Exists(workerProgram) {
+			if err := c.asRoot(ctx, c.M.Path(workerProgram), "worker-remove"); err != nil {
+				return err
+			}
 		}
 		st.Worker = false
 		if err := c.writeState(st); err != nil {
@@ -332,7 +350,7 @@ func (c *Client) removeAdded(ctx context.Context, st state) error {
 		}
 	}
 	if st.Path != "" {
-		if _, err := c.M.Cmd(ctx, system.Cmd{Name: "powershell", Env: []string{"PANE_CLUSTER_BIN=" + st.Path}, Args: []string{"-NoProfile", "-Command", removeFromPath}}); err != nil {
+		if _, err := c.path(ctx, removeScript, st.Path); err != nil {
 			return err
 		}
 	}
@@ -361,7 +379,11 @@ func (c *Client) Doctor(ctx context.Context) error {
 	version, hubURL, clients, err := c.Install.Status()
 	report("installed "+version, err)
 	if err == nil {
-		report("hub", c.checkHub(ctx, hubURL, version))
+		pin, hubErr := c.checkHub(ctx, hubURL, version)
+		report("hub", hubErr)
+		if d := pin.CertDays; d != nil {
+			report("cluster certificates", fmt.Errorf("one expires in %d days; on the Pi, `sudo pane-cluster-hub doctor` says which and what to run", max(*d, 0)))
+		}
 		if len(clients) == 0 {
 			report("clients", errors.New("registered with neither Claude Code nor Codex"))
 		}
@@ -378,6 +400,7 @@ func (c *Client) Doctor(ctx context.Context) error {
 		report("worker: service nomad", err)
 		_, err = c.M.Do(ctx, "systemctl", "is-active", "docker")
 		report("worker: service docker", err)
+		report("worker: certificate", c.checkCert())
 	}
 	if failed {
 		return errors.New("something does not work")
@@ -385,15 +408,38 @@ func (c *Client) Doctor(ctx context.Context) error {
 	return nil
 }
 
-func (c *Client) checkHub(ctx context.Context, url, version string) error {
+func (c *Client) checkHub(ctx context.Context, url, version string) (contract.PinResponse, error) {
+	var none contract.PinResponse
 	token, err := secretfile.ReadToken(c.Install.TokenFile())
 	if err != nil {
-		return err
+		return none, err
 	}
 	hub, err := c.Install.NewHub(url, token)
 	if err != nil {
+		return none, err
+	}
+	return hub.Pin(ctx, version)
+}
+
+// checkCert warns about the worker's certificate, whose date the root run
+// recorded: only root can read the certificate itself.
+func (c *Client) checkCert() error {
+	var rec workerRecord
+	if err := c.M.ReadJSON(workerFile, &rec); err != nil {
 		return err
 	}
-	_, err = hub.Pin(ctx, version)
-	return err
+	switch {
+	case rec.Expires.IsZero():
+		return errors.New("the worker is not set up; run the join line again, or make a new one with `sudo pane-cluster-hub invite --worker`")
+	case rec.Expires.Sub(c.now()) <= system.WarnBefore:
+		return fmt.Errorf("it stops working on %s; on the Pi run `sudo pane-cluster-hub invite --worker` and paste the line here", rec.Expires.Format(time.DateOnly))
+	}
+	return nil
+}
+
+func (c *Client) now() time.Time {
+	if c.Now != nil {
+		return c.Now()
+	}
+	return time.Now()
 }

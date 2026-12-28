@@ -1,13 +1,16 @@
 // Package hubsetup does on the Pi what docs/manual-setup.md describes by hand,
 // makes invites, and removes what it created.
+//
+// The ownership rule, which package join follows too: a file or unit is ours
+// only while it holds what our record says we wrote, a folder or route only
+// while the record says we made it, and the service user only while it carries
+// our comment; anything else is never overwritten or deleted.
 package hubsetup
 
 import (
 	"context"
 	"crypto/rand"
-	"crypto/x509"
 	"encoding/json"
-	"encoding/pem"
 	"errors"
 	"fmt"
 	"os"
@@ -30,12 +33,13 @@ const (
 	mgmtToken  = rootDir + "/management.token"
 
 	hubBinary  = "/usr/local/bin/pane-cluster-hub"
+	userNote   = "pane-cluster hub made by setup"
 	configDir  = "/etc/pane-cluster-hub"
 	dataDir    = "/var/lib/pane-cluster-hub"
 	hubUnit    = "/etc/systemd/system/pane-cluster-hub.service"
-	nomadUnit  = "/etc/systemd/system/nomad.service"
-	nomadDir   = "/etc/nomad.d"
-	nomadData  = "/opt/nomad"
+	nomadUnit  = system.NomadUnit
+	nomadDir   = system.NomadDir
+	nomadData  = system.NomadData
 	serviceUsr = "pane-cluster"
 
 	hubPort   = "8780"
@@ -82,6 +86,9 @@ type record struct {
 	IP     string          `json:"ip,omitempty"`
 	Made   map[string]bool `json:"made,omitempty"`
 	Done   map[string]bool `json:"done,omitempty"`
+	Owned  system.Owned    `json:"owned,omitempty"`
+	// Renewing means new certificates are not yet in place everywhere.
+	Renewing bool `json:"renewing,omitempty"`
 }
 
 // The things in record.Made.
@@ -105,6 +112,9 @@ func (s *Setup) load() (record, error) {
 	if r.Done == nil {
 		r.Done = map[string]bool{}
 	}
+	if r.Owned == nil {
+		r.Owned = system.Owned{}
+	}
 	return r, err
 }
 
@@ -126,14 +136,14 @@ func (s *Setup) steps(rel *Release) []step {
 	return []step{
 		{"user", "the system user " + serviceUsr, []string{madeUser}, s.user},
 		{"nomad", "Nomad " + system.NomadVersion + " at " + system.NomadBinary, []string{madeNomad},
-			func(ctx context.Context, _ *record) error { return s.M.InstallNomad(ctx) }},
+			func(ctx context.Context, r *record) error { return s.M.InstallNomad(ctx, r.Owned, s.saver(r)) }},
 		{"program", "the hub program at " + hubBinary, []string{madeHub},
-			func(_ context.Context, _ *record) error {
+			func(_ context.Context, r *record) error {
 				data, err := os.ReadFile(s.Self)
 				if err != nil {
 					return err
 				}
-				return s.M.Write(hubBinary, data, 0o755)
+				return s.claim(r, hubBinary, data, 0o755)
 			}},
 		{"certificates", "a certificate authority in " + caDir + " and the server's certificates", []string{madeCerts}, s.certificates},
 		{"server", "the Nomad server: " + nomadDir + ", " + nomadData + " and the service nomad", []string{madeNomad}, s.server},
@@ -168,8 +178,7 @@ func (s *Setup) Run(ctx context.Context, yes bool) error {
 		}
 	}
 	if len(todo) == 0 {
-		fmt.Fprintln(s.M.Out, "The hub is already set up; nothing was changed.\nFor a line to paste on another computer: sudo pane-cluster-hub invite")
-		return nil
+		return s.upkeep(ctx, &rec, yes)
 	}
 	if rel, err = s.check(ctx, &rec); err != nil {
 		return fmt.Errorf("nothing was changed: %w", err)
@@ -279,22 +288,29 @@ func (s *Setup) check(ctx context.Context, rec *record) (Release, error) {
 	if err := s.checkServe(ctx, rec); err != nil {
 		return nil, err
 	}
-	if !rec.Made[madeNomad] {
-		if found := m.ForeignNomad(ctx); found != "" {
-			return nil, fmt.Errorf("Nomad is already on this machine (%s) and setup did not install it, so it is left alone; remove it or set the hub up by hand (docs/manual-setup.md)", found)
-		}
+	kept := rec.Made[madeCerts] || rec.Made[madeData]
+	if found := m.ForeignNomad(ctx, rec.Owned, kept || rec.Made[madeNomad]); found != "" {
+		return nil, fmt.Errorf("Nomad is already on this machine (%s) and setup did not install it, so it is left alone; remove it or set the hub up by hand (docs/manual-setup.md)", found)
+	}
+	if !m.Owns(rec.Owned, nomadUnit) {
 		for _, addr := range []string{"127.0.0.1:4646", net.IP + ":4647", net.IP + ":4648"} {
 			if !s.PortFree(addr) {
 				return nil, fmt.Errorf("something already listens on %s", addr)
 			}
 		}
 	}
-	if !rec.Made[madeHub] {
-		for _, p := range []string{hubBinary, configDir, hubUnit} {
-			if m.Exists(p) {
-				return nil, fmt.Errorf("%s exists and setup did not create it, so it is left alone", p)
-			}
+	for _, p := range []string{hubBinary, hubUnit} {
+		if m.Exists(p) && !m.Owns(rec.Owned, p) {
+			return nil, fmt.Errorf("%s exists and setup did not create it, or it was changed, so it is left alone", p)
 		}
+	}
+	if !rec.Made[madeHub] && !kept && m.Exists(configDir) {
+		return nil, fmt.Errorf("%s exists and setup did not create it, so it is left alone", configDir)
+	}
+	if !rec.Made[madeCerts] && m.Exists(caDir) {
+		return nil, fmt.Errorf("%s exists and setup did not create it, so it is left alone", caDir)
+	}
+	if !m.Owns(rec.Owned, hubUnit) {
 		if !s.PortFree("127.0.0.1:" + hubPort) {
 			return nil, fmt.Errorf("something already listens on 127.0.0.1:%s", hubPort)
 		}
@@ -302,10 +318,8 @@ func (s *Setup) check(ctx context.Context, rec *record) (Release, error) {
 	if !rec.Made[madeData] && m.Exists(dataDir) {
 		return nil, fmt.Errorf("%s exists and setup did not create it, so it is left alone", dataDir)
 	}
-	if !rec.Made[madeUser] {
-		if _, err := m.Do(ctx, "getent", "passwd", serviceUsr); err == nil {
-			return nil, fmt.Errorf("a user named %s exists and setup did not create it", serviceUsr)
-		}
+	if exists, ours := s.serviceUser(ctx); exists && !ours {
+		return nil, fmt.Errorf("a user named %s exists and setup did not create it", serviceUsr)
 	}
 	if token := rec.Home + "/.config/pane-cluster/token"; !rec.Made[madeBridge] && m.Exists(token) {
 		return nil, fmt.Errorf("%s exists: this user already has a bridge set up by hand; run `pane-cluster uninstall` or delete the file first", token)
@@ -368,12 +382,33 @@ func (s *Setup) checkServe(ctx context.Context, rec *record) error {
 	return nil
 }
 
-func (s *Setup) user(ctx context.Context, _ *record) error {
-	if _, err := s.M.Do(ctx, "getent", "passwd", serviceUsr); err == nil {
-		return nil
+// serviceUser reports whether the service's user exists, and whether setup made
+// it.
+func (s *Setup) serviceUser(ctx context.Context) (exists, ours bool) {
+	out, err := s.M.Do(ctx, "getent", "passwd", serviceUsr)
+	if err != nil {
+		return false, false
 	}
-	_, err := s.M.Do(ctx, "useradd", "--system", "--no-create-home", "--shell", "/usr/sbin/nologin", serviceUsr)
+	f := strings.Split(strings.TrimSpace(string(out)), ":")
+	return true, len(f) > 4 && f[4] == userNote
+}
+
+func (s *Setup) user(ctx context.Context, _ *record) error {
+	switch exists, ours := s.serviceUser(ctx); {
+	case ours:
+		return nil
+	case exists:
+		return fmt.Errorf("a user named %s exists and setup did not create it", serviceUsr)
+	}
+	_, err := s.M.Do(ctx, "useradd", "--system", "--no-create-home", "--shell", "/usr/sbin/nologin", "--comment", userNote, serviceUsr)
 	return err
+}
+
+func (s *Setup) saver(r *record) func() error { return func() error { return s.save(*r) } }
+
+// claim writes a file of ours.
+func (s *Setup) claim(r *record, path string, data []byte, mode os.FileMode) error {
+	return s.M.Claim(r.Owned, s.saver(r), path, data, mode)
 }
 
 // nomad runs the installed CLI against the local server, with the management
@@ -418,20 +453,41 @@ func (s *Setup) certificates(ctx context.Context, rec *record) error {
 	return nil
 }
 
-func (s *Setup) copyFile(from, to string, mode os.FileMode) error {
+func (s *Setup) copyFile(r *record, from, to string, mode os.FileMode) error {
 	data, err := s.M.Read(from)
 	if err != nil {
 		return err
 	}
-	return s.M.Write(to, data, mode)
+	return s.claim(r, to, data, mode)
+}
+
+// serverCerts and hubCerts copy what the Nomad server and the hub read.
+func (s *Setup) serverCerts(r *record) error {
+	for name, mode := range map[string]os.FileMode{"nomad-agent-ca.pem": 0o644, "global-server-nomad.pem": 0o644, "global-server-nomad-key.pem": 0o600} {
+		if err := s.copyFile(r, caDir+"/"+name, nomadDir+"/tls/"+name, mode); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *Setup) hubCerts(ctx context.Context, r *record) error {
+	for name, to := range map[string]string{"nomad-agent-ca.pem": "ca.pem", "global-cli-nomad.pem": "cli.pem"} {
+		if err := s.copyFile(r, caDir+"/"+name, configDir+"/"+to, 0o644); err != nil {
+			return err
+		}
+	}
+	key := configDir + "/cli-key.pem"
+	if err := s.copyFile(r, caDir+"/global-cli-nomad-key.pem", key, 0o600); err != nil {
+		return err
+	}
+	return s.chown(ctx, key)
 }
 
 func (s *Setup) server(ctx context.Context, rec *record) error {
 	m := s.M
-	for name, mode := range map[string]os.FileMode{"nomad-agent-ca.pem": 0o644, "global-server-nomad.pem": 0o644, "global-server-nomad-key.pem": 0o600} {
-		if err := s.copyFile(caDir+"/"+name, nomadDir+"/tls/"+name, mode); err != nil {
-			return err
-		}
+	if err := s.serverCerts(rec); err != nil {
+		return err
 	}
 	if config := nomadDir + "/nomad.hcl"; !m.Exists(config) {
 		out, err := s.nomad(ctx, "", "operator", "gossip", "keyring", "generate")
@@ -439,14 +495,14 @@ func (s *Setup) server(ctx context.Context, rec *record) error {
 			return err
 		}
 		text := strings.NewReplacer("PI_TAILNET_IP", rec.IP, "GOSSIP_KEY", strings.TrimSpace(string(out))).Replace(deploy.NomadServer)
-		if err := m.Write(config, []byte(text), 0o600); err != nil {
+		if err := s.claim(rec, config, []byte(text), 0o600); err != nil {
 			return err
 		}
 	}
 	if err := os.MkdirAll(m.Path(nomadData+"/data"), 0o700); err != nil {
 		return err
 	}
-	if err := m.Write(nomadUnit, []byte(deploy.NomadService), 0o644); err != nil {
+	if err := s.claim(rec, nomadUnit, []byte(deploy.NomadService), 0o644); err != nil {
 		return err
 	}
 	return s.enable(ctx, "nomad")
@@ -519,7 +575,7 @@ func (s *Setup) chown(ctx context.Context, paths ...string) error {
 	return err
 }
 
-func (s *Setup) policy(ctx context.Context, _ *record) error {
+func (s *Setup) policy(ctx context.Context, rec *record) error {
 	m := s.M
 	policy := rootDir + "/pane-cluster.policy.hcl"
 	if err := m.Write(policy, []byte(jobs.HubPolicy), 0o600); err != nil {
@@ -541,7 +597,7 @@ func (s *Setup) policy(ctx context.Context, _ *record) error {
 		if json.Unmarshal(out, &token) != nil || token.SecretID == "" {
 			return errors.New("nomad printed no token") // never the output: it may hold one
 		}
-		if err := m.Write(path, []byte(token.SecretID+"\n"), 0o600); err != nil {
+		if err := s.claim(rec, path, []byte(token.SecretID+"\n"), 0o600); err != nil {
 			return err
 		}
 	}
@@ -563,12 +619,7 @@ func (s *Setup) jobs(ctx context.Context, image string) error {
 
 func (s *Setup) service(ctx context.Context, rec *record) error {
 	m := s.M
-	for from, to := range map[string]string{"nomad-agent-ca.pem": "ca.pem", "global-cli-nomad.pem": "cli.pem"} {
-		if err := s.copyFile(caDir+"/"+from, configDir+"/"+to, 0o644); err != nil {
-			return err
-		}
-	}
-	if err := s.copyFile(caDir+"/global-cli-nomad-key.pem", configDir+"/cli-key.pem", 0o600); err != nil {
+	if err := s.hubCerts(ctx, rec); err != nil {
 		return err
 	}
 	if err := os.MkdirAll(m.Path(dataDir), 0o700); err != nil {
@@ -580,10 +631,10 @@ func (s *Setup) service(ctx context.Context, rec *record) error {
 		}
 	}
 	unit := strings.ReplaceAll(deploy.HubService, "PI_NAME.TAILNET.ts.net", rec.Host)
-	if err := m.Write(hubUnit, []byte(unit), 0o644); err != nil {
+	if err := s.claim(rec, hubUnit, []byte(unit), 0o644); err != nil {
 		return err
 	}
-	if err := s.chown(ctx, configDir+"/cli-key.pem", dataDir, dataDir+"/policy.json"); err != nil {
+	if err := s.chown(ctx, dataDir, dataDir+"/policy.json"); err != nil {
 		return err
 	}
 	return s.enable(ctx, "pane-cluster-hub")
@@ -633,27 +684,4 @@ func (s *Setup) bridge(ctx context.Context, rec *record, rel Release) error {
 		return err
 	}
 	return s.asPerson(ctx, rec, program, "join", code)
-}
-
-// expiry is when the earliest of the hub's certificates stops working.
-func (s *Setup) expiry() (time.Time, error) {
-	var first time.Time
-	for _, name := range []string{"nomad-agent-ca.pem", "global-server-nomad.pem", "global-cli-nomad.pem"} {
-		data, err := s.M.Read(caDir + "/" + name)
-		if err != nil {
-			return first, err
-		}
-		block, _ := pem.Decode(data)
-		if block == nil {
-			return first, fmt.Errorf("%s is not a certificate", name)
-		}
-		cert, err := x509.ParseCertificate(block.Bytes)
-		if err != nil {
-			return first, err
-		}
-		if first.IsZero() || cert.NotAfter.Before(first) {
-			first = cert.NotAfter
-		}
-	}
-	return first, nil
 }

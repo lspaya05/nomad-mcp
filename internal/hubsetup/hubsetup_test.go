@@ -79,12 +79,14 @@ type pi struct {
 	rel      release
 	ports    map[string]bool // taken
 	download []byte
+	comments map[string]string // of the users
+	certs    []hub.Cert        // the workers', as the hub lists them
 }
 
 func newPi(t *testing.T) *pi {
 	t.Helper()
 	p := &pi{t: t, users: map[string]bool{"sam": true}, units: map[string]bool{}, serve: map[string]string{"443": "http://127.0.0.1:3000"},
-		https: true, missing: map[string]bool{"nomad": true}, rel: release{image: image}, ports: map[string]bool{}}
+		comments: map[string]string{}, https: true, missing: map[string]bool{"nomad": true}, rel: release{image: image}, ports: map[string]bool{}}
 	var archive bytes.Buffer
 	z := zip.NewWriter(&archive)
 	f, err := z.Create("nomad")
@@ -136,13 +138,14 @@ func newPi(t *testing.T) *pi {
 	return p
 }
 
-func certificate(t *testing.T) []byte {
+// certificate is valid for a year from now.
+func certificate(t *testing.T, now time.Time, years int) []byte {
 	t.Helper()
 	_, key, err := ed25519.GenerateKey(nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	template := &x509.Certificate{SerialNumber: big.NewInt(1), NotBefore: testNow, NotAfter: testNow.AddDate(1, 0, 0)}
+	template := &x509.Certificate{SerialNumber: big.NewInt(1), NotBefore: now, NotAfter: now.AddDate(years, 0, 0)}
 	der, err := x509.CreateCertificate(nil, template, template, key.Public(), key)
 	if err != nil {
 		t.Fatal(err)
@@ -172,9 +175,10 @@ func (p *pi) run(_ context.Context, c system.Cmd) ([]byte, error) {
 		if !p.users[args[1]] {
 			return nil, errors.New("no such user")
 		}
-		return []byte(args[1] + ":x:1000:1000::/home/" + args[1] + ":/bin/sh\n"), nil
+		return []byte(args[1] + ":x:1000:1000:" + p.comments[args[1]] + ":/home/" + args[1] + ":/bin/sh\n"), nil
 	case "useradd":
 		p.users[args[len(args)-1]] = true
+		p.comments[args[len(args)-1]] = args[slices.Index(args, "--comment")+1]
 	case "userdel":
 		delete(p.users, args[0])
 	case "tailscale":
@@ -227,6 +231,9 @@ func (p *pi) run(_ context.Context, c system.Cmd) ([]byte, error) {
 	case "nomad":
 		return p.nomad(c)
 	case "runuser":
+		if slices.Contains(args, "cert-list") {
+			return json.Marshal(p.certs)
+		}
 		if i := slices.Index(args, "invite-store"); i >= 0 {
 			var v hub.Invite
 			if err := json.Unmarshal(c.Stdin, &v); err != nil {
@@ -252,7 +259,11 @@ func (p *pi) nomad(c system.Cmd) ([]byte, error) {
 			}
 			content := []byte("key")
 			if !strings.HasSuffix(f, "-key.pem") {
-				content = certificate(p.t)
+				years := 1
+				if f == "nomad-agent-ca.pem" {
+					years = 5
+				}
+				content = certificate(p.t, p.setup.Now(), years)
 			}
 			if err := os.WriteFile(path, content, 0o600); err != nil {
 				return nil, err
@@ -579,7 +590,7 @@ func TestUninstall(t *testing.T) {
 			}
 			m := p.setup.M
 			launcher := "/home/sam/.local/share/pane-cluster/bin/pane-cluster"
-			for _, f := range []string{launcher, "/etc/other.conf", "/var/lib/other/data"} {
+			for _, f := range []string{launcher, "/home/sam/.config/pane-cluster/join.json", "/etc/other.conf", "/var/lib/other/data"} {
 				if err := m.Write(f, []byte("x"), 0o644); err != nil {
 					t.Fatal(err)
 				}
@@ -588,10 +599,17 @@ func TestUninstall(t *testing.T) {
 			if err := p.setup.Uninstall(t.Context(), c.yes, c.delete); err != nil {
 				t.Fatal(err, p.out.String())
 			}
-			for _, f := range []string{hubBinary, hubUnit, nomadUnit, system.NomadBinary} {
+			for _, f := range []string{hubUnit, nomadUnit, system.NomadBinary} {
 				if m.Exists(f) {
 					t.Errorf("%s was left", f)
 				}
+			}
+			// The program stays as long as there is something to delete with it.
+			if m.Exists(hubBinary) == c.gone {
+				t.Errorf("%s: exists is %v", hubBinary, m.Exists(hubBinary))
+			}
+			if !c.gone && !strings.Contains(p.out.String(), "sudo pane-cluster-hub uninstall --delete-data") {
+				t.Errorf("no command to delete what was kept:\n%s", p.out.String())
 			}
 			for _, f := range []string{rootDir, dataDir, configDir, nomadDir, nomadData} {
 				if m.Exists(f) == c.gone {
@@ -704,5 +722,147 @@ func TestDoctorReportsWhatIsBroken(t *testing.T) {
 		if !strings.Contains(p.out.String(), want) {
 			t.Errorf("missing %q:\n%s", want, p.out.String())
 		}
+	}
+}
+
+// A Nomad that the person installed is theirs, whatever setup did before.
+func TestANomadOfTheirsIsLeftAlone(t *testing.T) {
+	t.Parallel()
+	theirs := func(p *pi) {
+		for _, path := range []string{system.NomadBinary, nomadUnit, nomadDir + "/own.hcl"} {
+			if err := p.setup.M.Write(path, []byte("theirs"), 0o644); err != nil {
+				p.t.Fatal(err)
+			}
+		}
+		p.units["nomad"] = true
+	}
+	untouched := func(p *pi) {
+		p.t.Helper()
+		for _, path := range []string{system.NomadBinary, nomadUnit, nomadDir + "/own.hcl"} {
+			if data, err := p.setup.M.Read(path); err != nil || string(data) != "theirs" {
+				p.t.Errorf("%s: %q %v", path, data, err)
+			}
+		}
+		if !p.units["nomad"] {
+			p.t.Error("their service was disabled")
+		}
+	}
+	t.Run("installed after uninstall, then setup", func(t *testing.T) {
+		t.Parallel()
+		p := newPi(t)
+		if err := errors.Join(p.up(true), p.setup.Uninstall(t.Context(), true, false)); err != nil {
+			t.Fatal(err)
+		}
+		theirs(p)
+		if err := p.up(true); err == nil || !strings.Contains(err.Error(), "Nomad is already") {
+			t.Fatalf("got %v", err)
+		}
+		untouched(p)
+	})
+	for name, remove := range map[string]bool{"installed after uninstall, then uninstall": false, "then delete the data": true} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			p := newPi(t)
+			if err := errors.Join(p.up(true), p.setup.Uninstall(t.Context(), true, false)); err != nil {
+				t.Fatal(err)
+			}
+			theirs(p)
+			if err := p.setup.Uninstall(t.Context(), true, remove); err != nil {
+				t.Fatal(err)
+			}
+			untouched(p)
+		})
+	}
+	t.Run("installed after a failed download", func(t *testing.T) {
+		t.Parallel()
+		p := newPi(t)
+		good := p.download
+		p.download = []byte("cut off")
+		if err := p.up(true); err == nil {
+			t.Fatal("no error")
+		}
+		p.download = good
+		theirs(p)
+		if err := p.up(true); err == nil || !strings.Contains(err.Error(), "Nomad is already") {
+			t.Fatalf("got %v", err)
+		}
+		untouched(p)
+		if err := p.setup.Uninstall(t.Context(), true, true); err != nil {
+			t.Fatal(err)
+		}
+		untouched(p)
+	})
+}
+
+func TestWrongNomadHashInstallsNothing(t *testing.T) {
+	t.Parallel()
+	p := newPi(t)
+	p.setup.M.NomadSums = map[string]string{"arm64": strings.Repeat("0", 64)}
+	if err := p.up(true); err == nil || !strings.Contains(err.Error(), "SHA-256") {
+		t.Fatalf("got %v", err)
+	}
+	if p.setup.M.Exists(system.NomadBinary) {
+		t.Error("an unchecked program was installed")
+	}
+}
+
+func TestRenewal(t *testing.T) {
+	t.Parallel()
+	for name, broken := range map[string]string{"at once": "", "after a failed restart": "restart nomad"} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			p := newPi(t)
+			if err := p.up(true); err != nil {
+				t.Fatal(err)
+			}
+			m := p.setup.M
+			before := p.files()
+			p.setup.Now = func() time.Time { return testNow.AddDate(1, 0, -31) }
+			p.cmds = nil
+			if err := p.up(true); err != nil || len(p.changes()) != 0 {
+				t.Fatalf("31 days ahead: %v %q", err, p.changes())
+			}
+			p.setup.Now = func() time.Time { return testNow.AddDate(1, 0, -30) }
+			p.broken = broken
+			err := p.up(true)
+			if broken != "" {
+				if err == nil {
+					t.Fatal("the failure went unnoticed")
+				}
+				p.cmds = nil
+				err = p.up(true)
+			}
+			if err != nil {
+				t.Fatal(err, p.out.String())
+			}
+			for _, unit := range []string{"nomad", "pane-cluster-hub"} {
+				if !slices.Contains(p.changes(), "systemctl restart "+unit) {
+					t.Errorf("%s was not restarted: %q", unit, p.changes())
+				}
+			}
+			for _, path := range []string{nomadDir + "/tls/global-server-nomad.pem", configDir + "/cli.pem"} {
+				data, err := m.Read(path)
+				if err != nil || string(data) == before[path] {
+					t.Errorf("%s was not renewed: %v", path, err)
+				}
+			}
+			if data, _ := m.Read(caCert); string(data) != before[caCert] {
+				t.Error("the CA changed")
+			}
+		})
+	}
+}
+
+func TestDoctorWarnsAboutAWorkersCertificate(t *testing.T) {
+	t.Parallel()
+	p := newPi(t)
+	if err := p.up(true); err != nil {
+		t.Fatal(err)
+	}
+	p.certs = []hub.Cert{{Client: "w-old", Host: "box.example.ts.net", Expires: testNow.AddDate(0, 0, 10)}}
+	p.out.Reset()
+	if err := p.setup.Doctor(t.Context()); err == nil || !strings.Contains(p.out.String(), "box.example.ts.net") ||
+		!strings.Contains(p.out.String(), "invite --worker") {
+		t.Fatalf("doctor: %v\n%s", err, p.out.String())
 	}
 }

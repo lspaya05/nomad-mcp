@@ -164,7 +164,7 @@ func (h *Hub) submit(r *http.Request, who contract.Identity) (any, error) {
 			return nil, err
 		}
 	}
-	return contract.RunResponse{RunID: row.ID, State: row.State, Existing: existing}, nil
+	return contract.RunResponse{RunID: row.ID, State: row.State, Existing: existing, CertDays: h.certDays(ctx)}, nil
 }
 
 // insert records a pending run, or returns the run that already has this request

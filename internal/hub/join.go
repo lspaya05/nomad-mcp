@@ -29,6 +29,9 @@ type Invite struct {
 	ID        string    `json:"id"`
 	Sealed    []byte    `json:"sealed"`
 	Expires   time.Time `json:"expires"`
+	// CertExpires is when the certificate in the bundle stops working; zero for
+	// a client.
+	CertExpires time.Time `json:"cert_expires,omitzero"`
 }
 
 // TokenHash is what the hub keeps of a client's credential.
@@ -60,20 +63,44 @@ func (s *Store) AddInvite(ctx context.Context, v Invite, now time.Time) error {
 		}
 		_, err = tx.ExecContext(ctx, "INSERT INTO invites (id, client_id, sealed, expires_at) VALUES (?, ?, ?, ?)",
 			v.ID, v.Client, v.Sealed, v.Expires.UnixMilli())
+		if err == nil && !v.CertExpires.IsZero() {
+			_, err = tx.ExecContext(ctx, "INSERT INTO certificates (client_id, expires_at) VALUES (?, ?)",
+				v.Client, v.CertExpires.UnixMilli())
+		}
 		return err
 	})
 }
 
 // redeem takes an invite out of the store. One statement, so of two machines
-// that try at once only one gets it.
-func (s *Store) redeem(ctx context.Context, id string, now time.Time) ([]byte, error) {
+// that try at once only one gets it. A worker's new certificate replaces the
+// ones its host had.
+func (s *Store) redeem(ctx context.Context, id, host string, now time.Time) ([]byte, error) {
 	var sealed []byte
-	err := s.db.QueryRowContext(ctx, `DELETE FROM invites WHERE id = ? AND expires_at > ?
-		AND client_id IN (SELECT name FROM clients WHERE revoked = 0) RETURNING sealed`, id, now.UnixMilli()).Scan(&sealed)
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil, errInvite
+	err := s.tx(ctx, func(tx *sql.Tx) error {
+		var client string
+		err := tx.QueryRowContext(ctx, `DELETE FROM invites WHERE id = ? AND expires_at > ?
+			AND client_id IN (SELECT name FROM clients WHERE revoked = 0) RETURNING client_id, sealed`,
+			id, now.UnixMilli()).Scan(&client, &sealed)
+		if errors.Is(err, sql.ErrNoRows) {
+			return errInvite
+		}
+		if err != nil || host == "" {
+			return err
+		}
+		res, err := tx.ExecContext(ctx, "UPDATE certificates SET host = ? WHERE client_id = ?", host, client)
+		if err != nil {
+			return err
+		}
+		if n, err := res.RowsAffected(); err != nil || n == 0 {
+			return err
+		}
+		_, err = tx.ExecContext(ctx, "DELETE FROM certificates WHERE host = ? AND client_id != ?", host, client)
+		return err
+	})
+	if err != nil {
+		return nil, err
 	}
-	return sealed, err
+	return sealed, nil
 }
 
 var (
@@ -86,12 +113,24 @@ var (
 const (
 	joinFailures = 10
 	joinWindow   = time.Minute
+	maxHostBytes = 253
 )
 
 type limiter struct {
 	sync.Mutex
 	since  time.Time
 	failed int
+}
+
+// fail counts a failed attempt and returns how many this window holds.
+func (l *limiter) fail(now time.Time) int {
+	l.Lock()
+	defer l.Unlock()
+	if now.Sub(l.since) >= joinWindow {
+		l.since, l.failed = now, 0
+	}
+	l.failed++
+	return l.failed
 }
 
 // join serves contract.RouteJoin.
@@ -101,26 +140,23 @@ func (h *Hub) join(w http.ResponseWriter, r *http.Request) (any, error) {
 	if err := readJSON(r.Body, &req); err != nil {
 		return nil, err
 	}
-	// Held across the lookup, so that simultaneous guesses are counted too.
-	h.joins.Lock()
-	defer h.joins.Unlock()
-	now := h.clock.Now()
-	if now.Sub(h.joins.since) >= joinWindow {
-		h.joins.since, h.joins.failed = now, 0
+	if len(req.Host) > maxHostBytes {
+		return nil, contract.NewError(contract.CodeInvalidArgument, "the host name is too long")
 	}
-	if h.joins.failed >= joinFailures {
+	now := h.clock.Now()
+	// The right code is always looked up: a limit on everyone would let any
+	// device on the tailnet keep the owner from joining.
+	if id, bad := hex.DecodeString(req.ID); bad == nil && len(id) == 32 {
+		sealed, err := h.store.redeem(context.WithoutCancel(r.Context()), req.ID, req.Host, now)
+		if err == nil {
+			return contract.JoinResponse{Sealed: sealed}, nil
+		}
+		if !errors.Is(err, errInvite) {
+			return nil, err
+		}
+	}
+	if h.joins.fail(now) > joinFailures {
 		return nil, errLimited
 	}
-	if id, err := hex.DecodeString(req.ID); err != nil || len(id) != 32 {
-		h.joins.failed++
-		return nil, errInvite
-	}
-	sealed, err := h.store.redeem(context.WithoutCancel(r.Context()), req.ID, now)
-	if err != nil {
-		if errors.Is(err, errInvite) {
-			h.joins.failed++
-		}
-		return nil, err
-	}
-	return contract.JoinResponse{Sealed: sealed}, nil
+	return nil, errInvite
 }

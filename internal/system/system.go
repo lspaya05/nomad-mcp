@@ -15,6 +15,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 )
@@ -112,7 +113,7 @@ func (m *Machine) Exists(p string) bool {
 // Write replaces the file at p, so that a reader never sees half of it.
 func (m *Machine) Write(p string, data []byte, mode fs.FileMode) error {
 	path := m.Path(p)
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+	if err := m.Mkdir(filepath.ToSlash(filepath.Dir(p)), 0o755); err != nil {
 		return err
 	}
 	f, err := os.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+".*.tmp")
@@ -134,6 +135,27 @@ func (m *Machine) Write(p string, data []byte, mode fs.FileMode) error {
 		return err
 	}
 	return os.Rename(f.Name(), path)
+}
+
+// Mkdir makes the directory at p and any missing above it. The ones it makes get
+// mode, also under a umask that would take bits away.
+func (m *Machine) Mkdir(p string, mode fs.FileMode) error {
+	var missing []string
+	for dir := m.Path(p); ; dir = filepath.Dir(dir) {
+		if _, err := os.Stat(dir); !errors.Is(err, fs.ErrNotExist) || dir == filepath.Dir(dir) {
+			break
+		}
+		missing = append(missing, dir)
+	}
+	for _, dir := range slices.Backward(missing) {
+		if err := os.Mkdir(dir, mode); err != nil {
+			return err
+		}
+		if err := os.Chmod(dir, mode); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // Read returns the file at p.

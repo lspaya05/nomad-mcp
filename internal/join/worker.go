@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/lspaya05/nomad-mcp/deploy"
 	"github.com/lspaya05/nomad-mcp/internal/invite"
@@ -21,9 +22,9 @@ const (
 	workerDir     = "/var/lib/pane-cluster-worker"
 	workerFile    = workerDir + "/worker.json"
 	workerProgram = "/usr/local/lib/pane-cluster/pane-cluster"
-	nomadConfig   = "/etc/nomad.d/nomad.hcl"
-	nomadTLS      = "/etc/nomad.d/tls"
-	nomadUnit     = "/etc/systemd/system/nomad.service"
+	nomadConfig   = system.NomadDir + "/nomad.hcl"
+	nomadTLS      = system.NomadDir + "/tls"
+	nomadUnit     = system.NomadUnit
 
 	// The small profile of jobs/go.nomad.hcl needs this much.
 	smallJobMB = 4096
@@ -38,8 +39,20 @@ type workerPlan struct {
 	InstallDocker bool `json:"install_docker,omitempty"`
 }
 
+// workerRecord is read by the person's run too. Its hashes reveal nothing.
 type workerRecord struct {
-	Made bool `json:"made"`
+	Made    bool         `json:"made"` // the Nomad directories are ours
+	Owned   system.Owned `json:"owned,omitempty"`
+	Expires time.Time    `json:"expires,omitzero"` // of the certificate
+}
+
+func (c *Client) workerRecord() (workerRecord, error) {
+	var rec workerRecord
+	err := c.M.ReadJSON(workerFile, &rec)
+	if rec.Owned == nil {
+		rec.Owned = system.Owned{}
+	}
+	return rec, err
 }
 
 // reserve is the memory kept from Nomad for Pane: a quarter of the machine,
@@ -96,14 +109,12 @@ func (c *Client) planWorker(ctx context.Context) (workerPlan, error) {
 	if free := total - plan.ReservedMB; free < smallJobMB {
 		return plan, fmt.Errorf("it has %d MB of memory; with %d MB kept for Pane, the smallest test job (%d MB) does not fit", total, plan.ReservedMB, smallJobMB)
 	}
-	var rec workerRecord
-	if err := m.ReadJSON(workerFile, &rec); err != nil {
+	rec, err := c.workerRecord()
+	if err != nil {
 		return plan, err
 	}
-	if !rec.Made {
-		if found := m.ForeignNomad(ctx); found != "" {
-			return plan, fmt.Errorf("Nomad is already here (%s) and pane-cluster did not install it, so it is left alone", found)
-		}
+	if found := m.ForeignNomad(ctx, rec.Owned, rec.Made); found != "" {
+		return plan, fmt.Errorf("Nomad is already here (%s) and pane-cluster did not install it, so it is left alone", found)
 	}
 	fmt.Fprintf(m.Out, "memory: %d MB, of which %d MB stay free for Pane\n", total, plan.ReservedMB)
 	if total-plan.ReservedMB < largeJobMB {
@@ -160,17 +171,26 @@ func (c *Client) WorkerSetup(ctx context.Context, input []byte) error {
 	if err != nil {
 		return err
 	}
-	var rec workerRecord
-	if err := m.ReadJSON(workerFile, &rec); err != nil {
+	rec, err := c.workerRecord()
+	if err != nil {
 		return err
 	}
-	if !rec.Made {
-		if found := m.ForeignNomad(ctx); found != "" {
-			return fmt.Errorf("Nomad is already here (%s), so it is left alone", found)
-		}
-		if err := m.WriteJSON(workerFile, workerRecord{Made: true}, 0o644); err != nil {
-			return err
-		}
+	if found := m.ForeignNomad(ctx, rec.Owned, rec.Made); found != "" {
+		return fmt.Errorf("Nomad is already here (%s), so it is left alone", found)
+	}
+	save := func() error { return m.WriteJSON(workerFile, rec, 0o644) }
+	rec.Made = true
+	if err := save(); err != nil {
+		return err
+	}
+	// First of all, so that whatever fails afterwards, uninstall has its program.
+	// A copy that only root can write, for the removal that runs as root.
+	self, err := os.ReadFile(c.Self)
+	if err != nil {
+		return err
+	}
+	if err := m.Claim(rec.Owned, save, workerProgram, self, 0o755); err != nil {
+		return err
 	}
 	if in.Plan.InstallDocker {
 		name, runs, ok := c.dockerPackage()
@@ -183,15 +203,11 @@ func (c *Client) WorkerSetup(ctx context.Context, input []byte) error {
 			}
 		}
 	}
-	if err := m.InstallNomad(ctx); err != nil {
+	if err := m.InstallNomad(ctx, rec.Owned, save); err != nil {
 		return err
 	}
-	self, err := os.ReadFile(c.Self)
+	expires, err := system.CertExpiry([]byte(in.Bundle.Cert))
 	if err != nil {
-		return err
-	}
-	// A copy that only root can write, for the removal that runs as root.
-	if err := m.Write(workerProgram, self, 0o755); err != nil {
 		return err
 	}
 	for name, content := range map[string]string{
@@ -199,7 +215,7 @@ func (c *Client) WorkerSetup(ctx context.Context, input []byte) error {
 		"global-client-nomad.pem":     in.Bundle.Cert,
 		"global-client-nomad-key.pem": in.Bundle.Key,
 	} {
-		if err := m.Write(nomadTLS+"/"+name, []byte(content), 0o600); err != nil {
+		if err := m.Claim(rec.Owned, save, nomadTLS+"/"+name, []byte(content), 0o600); err != nil {
 			return err
 		}
 	}
@@ -208,13 +224,13 @@ func (c *Client) WorkerSetup(ctx context.Context, input []byte) error {
 		"PI_TAILNET_IP:4647", in.Bundle.Server,
 		"memory = 8192", "memory = "+strconv.Itoa(in.Plan.ReservedMB),
 	).Replace(deploy.NomadClient)
-	if err := m.Write(nomadConfig, []byte(config), 0o600); err != nil {
+	if err := m.Claim(rec.Owned, save, nomadConfig, []byte(config), 0o600); err != nil {
 		return err
 	}
-	if err := os.MkdirAll(m.Path("/opt/nomad/data"), 0o700); err != nil {
+	if err := m.Mkdir(system.NomadData+"/data", 0o700); err != nil {
 		return err
 	}
-	if err := m.Write(nomadUnit, []byte(deploy.NomadService), 0o644); err != nil {
+	if err := m.Claim(rec.Owned, save, nomadUnit, []byte(deploy.NomadService), 0o644); err != nil {
 		return err
 	}
 	for _, args := range [][]string{{"enable", "--now", "docker"}, {"daemon-reload"}, {"enable", "nomad"}, {"restart", "nomad"}} {
@@ -222,32 +238,48 @@ func (c *Client) WorkerSetup(ctx context.Context, input []byte) error {
 			return err
 		}
 	}
-	return nil
+	// Recorded once Nomad runs with it, which is what doctor reports.
+	rec.Expires = expires
+	return save()
 }
 
 // WorkerRemove runs as root and removes what WorkerSetup created. Docker stays:
 // other things may use it by now.
 func (c *Client) WorkerRemove(ctx context.Context) error {
 	m := c.M
-	var rec workerRecord
-	if err := m.ReadJSON(workerFile, &rec); err != nil {
+	rec, err := c.workerRecord()
+	if err != nil {
 		return err
 	}
 	if !rec.Made {
 		return nil
 	}
-	if m.Exists(nomadUnit) {
+	// Looked at while our own files are still there to be told apart.
+	foreign := m.ForeignNomad(ctx, rec.Owned, true)
+	ourUnit := m.Owns(rec.Owned, nomadUnit)
+	if ourUnit {
 		if _, err := m.Do(ctx, "systemctl", "disable", "--now", "nomad"); err != nil {
 			return err
 		}
-		if err := m.Remove(nomadUnit); err != nil {
+	}
+	for _, p := range []string{nomadUnit, system.NomadBinary, workerProgram} {
+		if err := m.Release(rec.Owned, p); err != nil {
 			return err
 		}
+	}
+	if ourUnit {
 		if _, err := m.Do(ctx, "systemctl", "daemon-reload"); err != nil {
 			return err
 		}
 	}
-	if err := m.Remove("/etc/nomad.d", "/opt/nomad", system.NomadBinary, workerProgram, workerDir); err != nil {
+	if foreign == "" {
+		if err := m.Remove(system.NomadDir, system.NomadData); err != nil {
+			return err
+		}
+	} else {
+		fmt.Fprintf(m.Out, "kept, because there is a Nomad that pane-cluster did not make (%s): %s and %s\n", foreign, system.NomadDir, system.NomadData)
+	}
+	if err := m.Remove(workerDir); err != nil {
 		return err
 	}
 	fmt.Fprintln(m.Out, "the worker was removed; Docker and the runner image were left")

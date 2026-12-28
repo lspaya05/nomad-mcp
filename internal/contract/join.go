@@ -10,6 +10,9 @@ func JoinPath() string { return "/v1/join" }
 // JoinRequest names an invite by a value derived from its code.
 type JoinRequest struct {
 	ID string `json:"id"` // 64 lowercase hex digits
+	// Host is the joining machine's tailnet name, so that the hub knows which
+	// worker certificate replaces which.
+	Host string `json:"host,omitempty"`
 }
 
 // JoinResponse carries what the inviter sealed for the joining machine.

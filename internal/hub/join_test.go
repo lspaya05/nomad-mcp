@@ -114,6 +114,7 @@ func TestTwoJoinsAtOnce(t *testing.T) {
 	}
 }
 
+// Guesses are limited, and no number of them keeps the right code out.
 func TestGuessingIsLimited(t *testing.T) {
 	t.Parallel()
 	e := newEnv(t)
@@ -123,14 +124,82 @@ func TestGuessingIsLimited(t *testing.T) {
 			t.Fatalf("guess %d: %d", i, code)
 		}
 	}
-	// Now even the right one has to wait, and the answer says nothing about it.
-	right, rightBody := e.join(idA)
-	wrong, wrongBody := e.join(idB)
-	if right != 429 || wrong != 429 || rightBody != wrongBody {
-		t.Fatalf("limited: %d %s / %d %s", right, rightBody, wrong, wrongBody)
+	for _, guess := range []string{idB, "not hex"} {
+		if code, body := e.join(guess); code != 429 {
+			t.Fatalf("over the limit: %d %s", code, body)
+		}
+	}
+	if code, body := e.join(idA); code != 200 {
+		t.Fatalf("the right code: %d %s", code, body)
 	}
 	e.clock.Advance(time.Minute)
-	if code, body := e.join(idA); code != 200 {
+	if code, body := e.join(idB); code != 404 {
 		t.Fatalf("after the window: %d %s", code, body)
+	}
+}
+
+func (e *env) inviteWorker(name, id string, certExpires time.Time) string {
+	e.t.Helper()
+	token := "token-of-" + name
+	err := e.store.AddInvite(e.t.Context(), hub.Invite{Client: name, TokenHash: hub.TokenHash(token), ID: id,
+		Sealed: []byte("sealed"), Expires: e.clock.Now().Add(15 * time.Minute), CertExpires: certExpires}, e.clock.Now())
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	return token
+}
+
+func (e *env) joinFrom(id, host string) {
+	e.t.Helper()
+	body, _ := json.Marshal(contract.JoinRequest{ID: id, Host: host})
+	if w := e.serve(e.request(http.MethodPost, contract.JoinPath(), "", "", bytes.NewReader(body))); w.Code != 200 {
+		e.t.Fatalf("join: %d %s", w.Code, w.Body)
+	}
+}
+
+func TestCertificateWarning(t *testing.T) {
+	t.Parallel()
+	const day = 24 * time.Hour
+	e := newEnv(t)
+	now := e.clock.Now()
+	first := e.inviteWorker("w-first", idA, now.Add(40*day))
+	days := func() *int {
+		t.Helper()
+		var pin contract.PinResponse
+		w := e.serve(e.request(http.MethodGet, contract.PinPath(), first, "", nil))
+		if err := json.Unmarshal(w.Body.Bytes(), &pin); err != nil || w.Code != 200 {
+			t.Fatalf("pin: %d %s", w.Code, w.Body)
+		}
+		return pin.CertDays
+	}
+	list := func() []hub.Cert {
+		t.Helper()
+		certs, err := e.store.Certificates(t.Context(), e.clock.Now())
+		if err != nil {
+			t.Fatal(err)
+		}
+		return certs
+	}
+	if len(list()) != 0 {
+		t.Fatal("a certificate that nobody redeemed counts")
+	}
+	e.joinFrom(idA, "box.example.ts.net")
+	if got := list(); len(got) != 1 || got[0].Host != "box.example.ts.net" || days() != nil {
+		t.Fatalf("40 days ahead: %+v", got)
+	}
+	e.clock.Advance(15 * day)
+	if d := days(); d == nil || *d != 25 {
+		t.Fatalf("25 days ahead: %v", d)
+	}
+	// A new line on the same host replaces its certificate.
+	e.inviteWorker("w-second", idB, e.clock.Now().Add(365*day))
+	e.joinFrom(idB, "box.example.ts.net")
+	if got := list(); len(got) != 1 || got[0].Client != "w-second" || days() != nil {
+		t.Fatalf("renewed: %+v", got)
+	}
+	// The hub's own certificate counts too.
+	e.hub.ServerCertExpiry = e.clock.Now().Add(3 * day)
+	if d := days(); d == nil || *d != 3 {
+		t.Fatalf("server: %v", d)
 	}
 }

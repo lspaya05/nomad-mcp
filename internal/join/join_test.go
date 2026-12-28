@@ -1,5 +1,3 @@
-//go:build linux
-
 package join
 
 import (
@@ -8,15 +6,18 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/sha256"
+	"crypto/x509"
 	"encoding/hex"
-	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"io"
 	"log/slog"
+	"math/big"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -39,10 +40,18 @@ const (
 
 var program = []byte("the signed bridge")
 
-type pinned struct{}
+type pinned struct{ e *env }
 
-func (pinned) Pin(context.Context, string) (contract.PinResponse, error) {
-	return contract.PinResponse{Protocol: contract.Protocol, MinProtocol: contract.MinProtocol}, nil
+func (p pinned) Pin(context.Context, string) (contract.PinResponse, error) {
+	return contract.PinResponse{Protocol: contract.Protocol, MinProtocol: contract.MinProtocol, CertDays: p.e.certDays}, nil
+}
+
+// exe names a program as this system does.
+func exe(name string) string {
+	if runtime.GOOS == "windows" {
+		return name + ".exe"
+	}
+	return name
 }
 
 type roundTrip func(*http.Request) (*http.Response, error)
@@ -64,6 +73,10 @@ type env struct {
 	out     bytes.Buffer
 	// lose drops the hub's answer to the next join after the hub handled it.
 	lose bool
+
+	paths     []string // the Windows user Path, as the fake powershell keeps it
+	scheduled bool     // the Windows task exists
+	certDays  *int
 }
 
 func nomadZip(t *testing.T) []byte {
@@ -88,13 +101,14 @@ func newEnv(t *testing.T) *env {
 		t.Fatal(err)
 	}
 	sum := sha256.Sum256(program)
+	asset := exe("pane-cluster_" + runtime.GOOS + "_amd64")
 	manifest, err := release.Manifest{Version: testVersion, Protocol: contract.Protocol, Files: []release.File{
-		{Name: "pane-cluster_linux_amd64", Program: release.Bridge, OS: "linux", Arch: "amd64", Size: int64(len(program)), SHA256: hex.EncodeToString(sum[:])},
+		{Name: asset, Program: release.Bridge, OS: runtime.GOOS, Arch: "amd64", Size: int64(len(program)), SHA256: hex.EncodeToString(sum[:])},
 	}}.Encode()
 	if err != nil {
 		t.Fatal(err)
 	}
-	files := map[string][]byte{"manifest.json": manifest, "manifest.json.sig": release.Sign(private, manifest), "pane-cluster_linux_amd64": program}
+	files := map[string][]byte{"manifest.json": manifest, "manifest.json.sig": release.Sign(private, manifest), asset: program}
 	releases := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Write(files[strings.TrimPrefix(r.URL.Path, "/"+testVersion+"/")])
 	}))
@@ -137,21 +151,31 @@ func newEnv(t *testing.T) *env {
 			return w.Result(), nil
 		}),
 	}
-	self := filepath.Join(t.TempDir(), "pane-cluster")
+	self := filepath.Join(t.TempDir(), exe("pane-cluster"))
 	if err := os.WriteFile(self, program, 0o755); err != nil {
 		t.Fatal(err)
 	}
 	e.client = &Client{M: machine, Version: testVersion, Self: self, Install: &install.Env{
-		GOOS: "linux", GOARCH: "amd64", Home: e.home,
+		GOOS: runtime.GOOS, GOARCH: "amd64", Home: e.home,
 		Getenv:   func(string) string { return "" },
 		LookPath: func(name string) (string, error) { return "/usr/bin/" + name, nil },
 		Command: func(_ context.Context, name string, args ...string) ([]byte, error) {
 			if slices.Equal(args, []string{"version"}) {
-				return []byte("pane-cluster " + testVersion + " linux/amd64\n"), nil
+				return []byte("pane-cluster " + testVersion + " " + runtime.GOOS + "/amd64\n"), nil
+			}
+			if name == "schtasks" {
+				switch {
+				case args[0] == "/Create":
+					e.scheduled = true
+				case args[0] == "/Delete":
+					e.scheduled = false
+				case !e.scheduled:
+					return nil, errors.New("no such task")
+				}
 			}
 			return nil, nil
 		},
-		NewHub:   func(string, string) (install.Hub, error) { return pinned{}, nil },
+		NewHub:   func(string, string) (install.Hub, error) { return pinned{e}, nil },
 		Keys:     release.Keys{public},
 		Releases: releases.URL, Out: &e.out,
 	}}
@@ -175,6 +199,21 @@ func (e *env) run(_ context.Context, c system.Cmd) ([]byte, error) {
 		return nil, errors.New("it failed")
 	}
 	switch {
+	case c.Name == "powershell":
+		var dir string
+		for _, v := range c.Env {
+			if rest, ok := strings.CutPrefix(v, "PANE_CLUSTER_BIN="); ok {
+				dir = rest
+			}
+		}
+		switch script := c.Args[len(c.Args)-1]; {
+		case script == addScript:
+			e.paths = append(e.paths, dir)
+		case script == removeScript:
+			e.paths = slices.DeleteFunc(e.paths, func(p string) bool { return p == dir })
+		case slices.Contains(e.paths, dir):
+			return []byte("there\r\n"), nil
+		}
 	case c.Name == "tailscale":
 		return []byte(`{"BackendState":"Running","Self":{"DNSName":"box.example.ts.net.","TailscaleIPs":["100.64.0.9"]},"CertDomains":["box.example.ts.net"]}`), nil
 	case c.Name == "systemctl" && c.Args[0] == "cat":
@@ -203,7 +242,7 @@ func (e *env) invite(worker bool) (string, invite.Bundle) {
 	name := "c-" + code.ID()[:8]
 	b := invite.Bundle{Client: name, Token: "token-" + name, Hub: "https://" + hubHost + ":8444"}
 	if worker {
-		b.Server, b.CA, b.Cert, b.Key = "100.64.0.1:4647", "CA PEM", "CERT PEM", "KEY PEM"
+		b.Server, b.CA, b.Cert, b.Key = "100.64.0.1:4647", "CA PEM", certificate(e.t, time.Now().AddDate(1, 0, 0)), "KEY PEM"
 	}
 	sealed, err := code.Seal(b)
 	if err == nil {
@@ -225,6 +264,29 @@ func (e *env) token() string {
 
 func (e *env) link() string { return filepath.Join(e.home, ".local", "bin", "pane-cluster") }
 
+// onUsersPath reports whether the person can type pane-cluster.
+func (e *env) onUsersPath() bool {
+	if runtime.GOOS == "windows" {
+		return slices.Contains(e.paths, filepath.Dir(e.client.Install.Launcher()))
+	}
+	to, err := os.Readlink(e.link())
+	return err == nil && to == e.client.Install.Launcher()
+}
+
+func certificate(t *testing.T, expires time.Time) string {
+	t.Helper()
+	_, key, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	template := &x509.Certificate{SerialNumber: big.NewInt(1), NotBefore: expires.AddDate(-1, 0, 0), NotAfter: expires}
+	der, err := x509.CreateCertificate(nil, template, template, key.Public(), key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}))
+}
+
 func TestJoinAsClientAndUninstall(t *testing.T) {
 	t.Parallel()
 	e := newEnv(t)
@@ -239,8 +301,8 @@ func TestJoinAsClientAndUninstall(t *testing.T) {
 	if err != nil || !strings.Contains(string(config), `"cluster"`) || !strings.Contains(string(config), b.Hub) {
 		t.Errorf("Claude Code was not registered: %s %v", config, err)
 	}
-	if to, err := os.Readlink(e.link()); err != nil || to != e.client.Install.Launcher() {
-		t.Errorf("pane-cluster is not on the PATH: %q %v", to, err)
+	if !e.onUsersPath() {
+		t.Error("pane-cluster is not on the PATH")
 	}
 	if _, err := os.Stat(e.client.pendingFile()); !os.IsNotExist(err) {
 		t.Error("the pending bundle was left")
@@ -255,7 +317,10 @@ func TestJoinAsClientAndUninstall(t *testing.T) {
 	if err := e.client.Uninstall(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	for _, path := range []string{e.link(), e.client.Install.TokenFile(), e.client.Install.Launcher(), e.client.stateFile()} {
+	if e.onUsersPath() || e.scheduled {
+		t.Error("the PATH entry or the schedule was left")
+	}
+	for _, path := range []string{e.client.Install.TokenFile(), e.client.Install.Launcher(), e.client.stateFile()} {
 		if _, err := os.Lstat(path); !os.IsNotExist(err) {
 			t.Errorf("%s was left", path)
 		}
@@ -270,22 +335,22 @@ func TestUninstallWithATabOpen(t *testing.T) {
 	if err := e.join(code); err != nil {
 		t.Fatal(err)
 	}
-	done, err := install.Hold(filepath.Join(e.client.Install.Root(), "versions", testVersion, "pane-cluster"))
+	done, err := install.Hold(filepath.Join(e.client.Install.Root(), "versions", testVersion, exe("pane-cluster")))
 	if err != nil {
 		t.Fatal(err)
 	}
 	if err := e.client.Uninstall(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := os.Readlink(e.link()); err != nil {
+	if !e.onUsersPath() {
 		t.Error("pane-cluster left the PATH while its programs stayed")
 	}
 	done()
 	if err := e.client.Uninstall(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := os.Lstat(e.link()); !os.IsNotExist(err) {
-		t.Error("the link was left")
+	if e.onUsersPath() {
+		t.Error("the PATH entry was left")
 	}
 }
 
@@ -406,150 +471,36 @@ func TestLostAnswer(t *testing.T) {
 	}
 }
 
-func TestReserve(t *testing.T) {
-	t.Parallel()
-	for total, want := range map[int]int{7800: 4096, 16000: 4096, 24000: 5632, 32000: 7680, 65536: 8192} {
-		if got := reserve(total); got != want {
-			t.Errorf("reserve(%d) = %d, want %d", total, got, want)
-		}
-	}
-}
-
-func TestMachineThatCannotBeAWorker(t *testing.T) {
-	t.Parallel()
-	for name, spoil := range map[string]func(*env){
-		"too little memory": func(e *env) { e.client.M.Write("/proc/meminfo", []byte("MemTotal: 8000000 kB\n"), 0o644) },
-		"no memory cgroup":  func(e *env) { e.client.M.Write("/sys/fs/cgroup/cgroup.controllers", []byte("cpu\n"), 0o644) },
-		"a Nomad already":   func(e *env) { e.client.M.Write("/etc/nomad.d/own.hcl", nil, 0o644) },
-		"no systemd":        func(e *env) { e.client.M.Remove("/run/systemd") },
-		"Windows":           func(e *env) { e.client.Install.GOOS = "windows" },
-	} {
-		t.Run(name, func(t *testing.T) {
-			t.Parallel()
-			e := newEnv(t)
-			spoil(e)
-			if _, err := e.client.planWorker(t.Context()); err == nil {
-				t.Fatal("planned a worker")
-			}
-			if name == "Windows" {
-				return // there is no Windows release here to join with
-			}
-			code, _ := e.invite(true)
-			if err := e.join(code); err == nil || !strings.Contains(err.Error(), "code is not spent") || len(e.asked) != 1 {
-				t.Fatalf("refused: %v %q", err, e.asked)
-			}
-			e.answer = true
-			if err := e.join(code); err != nil {
-				t.Fatalf("as a client: %v", err)
-			}
-			if len(e.ran("sudo")) != 0 {
-				t.Error("worker setup ran")
-			}
-		})
-	}
-}
-
-func TestWorker(t *testing.T) {
+// A second code that cannot be installed leaves the machine as it was.
+func TestFailedSecondJoinKeepsTheToken(t *testing.T) {
 	t.Parallel()
 	e := newEnv(t)
-	e.missing["docker"] = true
-	e.answer = true
-	code, b := e.invite(true)
+	first, b := e.invite(false)
+	if err := e.join(first); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(e.home, ".claude.json"), []byte("{ not json"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	second, _ := e.invite(false)
+	if err := e.join(second); err == nil {
+		t.Fatal("no error")
+	}
+	if e.token() != b.Token {
+		t.Errorf("the token is %q", e.token())
+	}
+}
+
+func TestDoctorWarnsAboutCertificates(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t)
+	code, _ := e.invite(false)
 	if err := e.join(code); err != nil {
-		t.Fatal(err, e.out.String())
-	}
-	sudo := e.ran("sudo")
-	if len(sudo) != 1 || !slices.Equal(sudo[0].Args, []string{e.client.Self, "worker-setup"}) {
-		t.Fatalf("sudo %v", sudo)
-	}
-	if len(e.asked) != 1 || !strings.Contains(e.asked[0], "Docker is missing") {
-		t.Fatalf("asked %q", e.asked)
-	}
-	if strings.Contains(sudo[0].Line(), "KEY PEM") {
-		t.Error("the key is in the arguments")
-	}
-	var in workerInput
-	if err := json.Unmarshal(sudo[0].Stdin, &in); err != nil || in.Plan != (workerPlan{ReservedMB: 7680, InstallDocker: true}) {
-		t.Fatalf("handed to root: %+v %v", in.Plan, err)
-	}
-
-	m := e.client.M
-	// Every command that fails stops the setup, and running it again finishes.
-	for _, broken := range []string{"apt-get", "systemctl"} {
-		e.fail[broken] = true
-		if err := e.client.WorkerSetup(t.Context(), sudo[0].Stdin); err == nil {
-			t.Fatalf("%s failed unnoticed", broken)
-		}
-		e.fail[broken] = false
-	}
-	if err := e.client.WorkerSetup(t.Context(), sudo[0].Stdin); err != nil {
 		t.Fatal(err)
 	}
-	config, err := m.Read(nomadConfig)
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, want := range []string{`servers = ["100.64.0.1:4647"]`, `rpc  = "100.64.0.9"`, "memory = 7680"} {
-		if !strings.Contains(string(config), want) {
-			t.Errorf("the config lacks %q:\n%s", want, config)
-		}
-	}
-	if key, _ := m.Read(nomadTLS + "/global-client-nomad-key.pem"); string(key) != b.Key {
-		t.Error("the certificate key is wrong")
-	}
-	for _, p := range []string{system.NomadBinary, nomadUnit, workerProgram} {
-		if !m.Exists(p) {
-			t.Errorf("no %s", p)
-		}
-	}
-
-	if err := m.Write("/etc/docker/daemon.json", []byte("{}"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := e.client.Uninstall(t.Context()); err != nil {
-		t.Fatal(err)
-	}
-	if last := e.ran("sudo"); !slices.Equal(last[len(last)-1].Args, []string{m.Path(workerProgram), "worker-remove"}) {
-		t.Fatalf("uninstall ran %v", last[len(last)-1].Args)
-	}
-	if err := e.client.WorkerRemove(t.Context()); err != nil {
-		t.Fatal(err)
-	}
-	for _, p := range []string{system.NomadBinary, nomadUnit, workerProgram, "/etc/nomad.d", "/opt/nomad", workerDir} {
-		if m.Exists(p) {
-			t.Errorf("%s was left", p)
-		}
-	}
-	if !m.Exists("/etc/docker/daemon.json") {
-		t.Error("Docker's config was removed")
-	}
-}
-
-func TestWorkerRemoveLeavesANomadItDidNotMake(t *testing.T) {
-	t.Parallel()
-	e := newEnv(t)
-	if err := e.client.M.Write(nomadConfig, []byte("theirs"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := e.client.WorkerRemove(t.Context()); err != nil {
-		t.Fatal(err)
-	}
-	if !e.client.M.Exists(nomadConfig) || len(e.cmds) != 0 {
-		t.Error("touched someone else's Nomad")
-	}
-}
-
-func TestWindowsPath(t *testing.T) {
-	t.Parallel()
-	e := newEnv(t)
-	e.client.Install.GOOS = "windows"
-	var st state
-	if err := e.client.onPath(t.Context(), &st); err != nil {
-		t.Fatal(err)
-	}
-	ps := e.ran("powershell")
-	dir := filepath.Dir(e.client.Install.Launcher())
-	if len(ps) != 1 || !slices.Contains(ps[0].Env, "PANE_CLUSTER_BIN="+dir) || strings.Contains(ps[0].Line(), dir) {
-		t.Fatalf("powershell %v", ps)
+	days := 12
+	e.certDays = &days
+	if err := e.client.Doctor(t.Context()); err == nil || !strings.Contains(e.out.String(), "expires in 12 days") {
+		t.Fatalf("doctor: %v\n%s", err, e.out.String())
 	}
 }

@@ -82,6 +82,8 @@ rm nomad-agent-ca.pem global-client-nomad.pem global-client-nomad-key.pem
 
 The CA key never leaves `~/nomad-ca`.
 
+**If `pane-cluster-hub setup` made your hub, skip to this:** run the setup line again (or `sudo pane-cluster-hub setup`) within 30 days of expiry, and it renews the hub's certificates and restarts Nomad and the hub. A worker gets a new certificate from `sudo pane-cluster-hub invite --worker` and the line that prints. Every `doctor` warns from 30 days before, and so does the reply to `run`. The rest of this section is for a hub set up by hand.
+
 **These certificates stop working after 365 days** (the CA after 5 years), and then nothing connects. `openssl x509 -enddate -noout -in ~/nomad-ca/global-server-nomad.pem` shows when. To reissue, on the Pi keep the CA, remove the rest and make them again:
 
 ```sh
@@ -302,9 +304,9 @@ What they run, if you want to read about it first:
 | `pane-cluster-hub invite [--worker]` | makes a client credential, and for a worker its Nomad certificate, and prints a line with a code that works once, within 15 minutes |
 | `pane-cluster join CODE` | installs and registers the bridge and turns on updates; for a worker also sets up Docker (asking first) and the Nomad client, keeping a quarter of the memory (4 to 8 GB) for Pane |
 
-The runner image comes from GitHub's registry by the digest in the signed manifest, not from a registry on the worker. `hub` puts the CA key and the management token in `/var/lib/pane-cluster-root`, which only root reads. The certificates last a year; `sudo pane-cluster-hub doctor` warns a month before. **Removing a worker does not revoke its certificate**: until it expires, a copy of its key could join Nomad again from your tailnet.
+The runner image comes from GitHub's registry by the digest in the signed manifest, not from a registry on the worker. `hub` puts the CA key and the management token in `/var/lib/pane-cluster-root`, which only root reads. The certificates last a year; [renewing them](#3-certificates) is running the setup line again for the hub, and `invite --worker` for a worker. A file or service that setup did not write, or that was changed since, is never overwritten or removed. **Removing a worker does not revoke its certificate**: until it expires, a copy of its key could join Nomad again from your tailnet.
 
-`pane-cluster uninstall` and `sudo pane-cluster-hub uninstall` undo them. Docker and the runner image stay.
+`pane-cluster uninstall` and `sudo pane-cluster-hub uninstall` undo them. An uninstall that keeps the run history and certificates keeps the hub program too, so that `sudo pane-cluster-hub uninstall --delete-data` can delete them later. Docker and the runner image stay.
 
 #### Checking the release yourself
 

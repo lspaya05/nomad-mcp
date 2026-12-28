@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"time"
 
 	"github.com/lspaya05/nomad-mcp/internal/hub"
 	"github.com/lspaya05/nomad-mcp/internal/invite"
@@ -64,11 +65,15 @@ func (s *Setup) invite(ctx context.Context, rec *record, worker bool) (string, e
 		Token:  base64.RawURLEncoding.EncodeToString(random[4:]),
 		Hub:    "https://" + rec.Host + ":" + servePort,
 	}
+	var certExpires time.Time
 	if worker {
 		if err := s.workerCertificate(ctx, &bundle); err != nil {
 			return "", err
 		}
 		bundle.Server = rec.IP + ":4647"
+		if certExpires, err = system.CertExpiry([]byte(bundle.Cert)); err != nil {
+			return "", fmt.Errorf("the worker's certificate: %w", err)
+		}
 	}
 	sealed, err := code.Seal(bundle)
 	if err != nil {
@@ -77,7 +82,7 @@ func (s *Setup) invite(ctx context.Context, rec *record, worker bool) (string, e
 	now := s.Now()
 	data, err := json.Marshal(hub.Invite{
 		Client: bundle.Client, TokenHash: hub.TokenHash(bundle.Token), ID: code.ID(),
-		Sealed: sealed, Expires: now.Add(invite.TTL),
+		Sealed: sealed, Expires: now.Add(invite.TTL), CertExpires: certExpires,
 	})
 	if err != nil {
 		return "", err

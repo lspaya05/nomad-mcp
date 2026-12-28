@@ -62,6 +62,7 @@ func noArgs(f func(*join.Client, context.Context) error) func(context.Context, [
 
 // workerSetup is the part of join that runs as root.
 func workerSetup(ctx context.Context, args []string, stderr io.Writer) error {
+	openUmask()
 	input, err := io.ReadAll(io.LimitReader(os.Stdin, 64<<10))
 	if err != nil {
 		return err

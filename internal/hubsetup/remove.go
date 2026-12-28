@@ -4,16 +4,15 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io/fs"
-	"os"
 	"strings"
 
 	"github.com/lspaya05/nomad-mcp/internal/system"
 )
 
 // Uninstall removes what setup created. Run history and certificates stay
-// unless the person says to delete them, or deleteData is set. yes skips the
-// question whether to uninstall, and answers the other with deleteData.
+// unless the person says to delete them, or deleteData is set, and so does the
+// hub program, which deletes them later. yes skips the question whether to
+// uninstall, and answers the other with deleteData.
 func (s *Setup) Uninstall(ctx context.Context, yes, deleteData bool) error {
 	rec, err := s.load()
 	if err != nil {
@@ -38,7 +37,8 @@ func (s *Setup) Uninstall(ctx context.Context, yes, deleteData bool) error {
 
 	if rec.Made[madeBridge] {
 		launcher := rec.Home + "/.local/share/pane-cluster/bin/pane-cluster"
-		if m.Exists(launcher) {
+		// Only the bridge that setup's join put there; join leaves this file.
+		if m.Exists(rec.Home+"/.config/pane-cluster/join.json") && m.Exists(launcher) {
 			if err := s.asPerson(ctx, &rec, m.Path(launcher), "uninstall"); err != nil {
 				return err
 			}
@@ -67,46 +67,56 @@ func (s *Setup) Uninstall(ctx context.Context, yes, deleteData bool) error {
 		}
 		delete(rec.Made, madeServe)
 	}
-	if rec.Made[madeHub] {
-		if err := s.removeService(ctx, "pane-cluster-hub", hubUnit); err != nil {
-			return err
-		}
-		if err := m.Remove(hubBinary); err != nil {
-			return err
-		}
-	}
-	if rec.Made[madeNomad] {
-		if err := s.removeService(ctx, "nomad", nomadUnit); err != nil {
-			return err
-		}
-		if err := m.Remove(system.NomadBinary); err != nil {
+	// The folders that the record says we made, noted before it forgets.
+	hubDirs := rec.Made[madeHub] || rec.Made[madeData] || rec.Made[madeCerts]
+	nomadDirs := rec.Made[madeNomad] || rec.Made[madeCerts] || rec.Made[madeData]
+	// Looked at while our own files are still there to be told apart.
+	foreign := m.ForeignNomad(ctx, rec.Owned, nomadDirs)
+	for _, service := range []struct{ name, unit string }{{"pane-cluster-hub", hubUnit}, {"nomad", nomadUnit}} {
+		if err := s.removeService(ctx, &rec, service.name, service.unit); err != nil {
 			return err
 		}
 	}
-	rec.Done = map[string]bool{}
+	if err := m.Release(rec.Owned, system.NomadBinary); err != nil {
+		return err
+	}
+	delete(rec.Made, madeNomad)
+	delete(rec.Made, madeHub)
+	rec.Done, rec.Renewing = map[string]bool{}, false
+	// The folders stay ours while something is kept in them.
 	if err := s.save(rec); err != nil {
 		return err
 	}
 	if !deleteData {
-		fmt.Fprintf(m.Out, "kept: the run history in %s and %s, the certificates in %s and %s\n", dataDir, nomadData, caDir, nomadDir)
+		fmt.Fprintf(m.Out, "kept: the run history in %s and %s, the certificates in %s and %s\n"+
+			"To delete them: sudo pane-cluster-hub uninstall --delete-data\n", dataDir, nomadData, caDir, nomadDir)
 		return nil
 	}
+
 	var paths []string
+	if hubDirs {
+		paths = append(paths, configDir)
+	}
 	if rec.Made[madeData] {
 		paths = append(paths, dataDir)
 	}
-	if rec.Made[madeCerts] || rec.Made[madeNomad] {
-		paths = append(paths, configDir, nomadDir, nomadData)
+	switch {
+	case !nomadDirs:
+	case foreign == "":
+		paths = append(paths, nomadDir, nomadData)
+	default:
+		fmt.Fprintf(m.Out, "kept, because there is a Nomad that setup did not make (%s): %s and %s\n", foreign, nomadDir, nomadData)
 	}
 	if err := m.Remove(paths...); err != nil {
 		return err
 	}
-	if rec.Made[madeUser] {
-		if _, err := m.Do(ctx, "getent", "passwd", serviceUsr); err == nil {
-			if _, err := m.Do(ctx, "userdel", serviceUsr); err != nil {
-				return err
-			}
+	if _, ours := s.serviceUser(ctx); ours {
+		if _, err := m.Do(ctx, "userdel", serviceUsr); err != nil {
+			return err
 		}
+	}
+	if err := m.Release(rec.Owned, hubBinary); err != nil {
+		return err
 	}
 	if err := m.Remove(rootDir); err != nil {
 		return err
@@ -115,15 +125,19 @@ func (s *Setup) Uninstall(ctx context.Context, yes, deleteData bool) error {
 	return nil
 }
 
-func (s *Setup) removeService(ctx context.Context, name, unit string) error {
-	if !s.M.Exists(unit) {
+// removeService stops and removes a service only while its unit is ours.
+func (s *Setup) removeService(ctx context.Context, rec *record, name, unit string) error {
+	ours := s.M.Owns(rec.Owned, unit)
+	if ours {
+		if _, err := s.M.Do(ctx, "systemctl", "disable", "--now", name); err != nil {
+			return err
+		}
+	}
+	if err := s.M.Release(rec.Owned, unit); err != nil {
+		return err
+	}
+	if !ours {
 		return nil
-	}
-	if _, err := s.M.Do(ctx, "systemctl", "disable", "--now", name); err != nil {
-		return err
-	}
-	if err := os.Remove(s.M.Path(unit)); err != nil && !errors.Is(err, fs.ErrNotExist) {
-		return err
 	}
 	_, err := s.M.Do(ctx, "systemctl", "daemon-reload")
 	return err
@@ -173,11 +187,7 @@ func (s *Setup) Doctor(ctx context.Context) error {
 		_, err := s.management(ctx, "job", "status", "-namespace=pane-cluster", job)
 		report("job "+job, err)
 	}
-	end, err := s.expiry()
-	if err == nil && end.Sub(s.Now()).Hours() < 30*24 {
-		err = fmt.Errorf("they stop working on %s; see docs/manual-setup.md, Certificates", end.Format("2006-01-02"))
-	}
-	report("certificates", err)
+	report("certificates", s.checkCerts(ctx))
 	if failed {
 		return errors.New("something does not work")
 	}

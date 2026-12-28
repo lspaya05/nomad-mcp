@@ -146,6 +146,7 @@ Needs a published release, with the runner image public, and machines where the 
 - [ ] **A code works once** and not after 15 minutes: paste the line again, and an old one.
 - [ ] **Windows,** from the PowerShell line: it installs, offers to join as a client when the code is a worker's, and `pane-cluster doctor` works in a new window. Note what Smart App Control does.
 - [ ] **Updates** run while you are logged out on the Pi (`systemctl --user list-timers`).
+- [ ] **Certificates:** with the clock of a test hub set 11 months ahead, `doctor` warns on the Pi and the worker, a `run` reply says so, the setup line renews the hub and `invite --worker` renews the worker.
 - [ ] **Uninstall** on the worker, then on the Pi: services, the 8444 route and the programs are gone, other routes and Docker stay, and the history and certificates stay until you say otherwise.
 
 ## Removing everything

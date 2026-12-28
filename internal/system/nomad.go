@@ -29,24 +29,8 @@ const (
 	maxNomad    = 512 << 20
 )
 
-// ForeignNomad says what shows that someone else's Nomad is here, or "".
-func (m *Machine) ForeignNomad(ctx context.Context) string {
-	for _, p := range []string{NomadBinary, "/etc/nomad.d", "/opt/nomad", "/etc/systemd/system/nomad.service"} {
-		if m.Exists(p) {
-			return p
-		}
-	}
-	if path, err := m.LookPath("nomad"); err == nil {
-		return path
-	}
-	if _, err := m.Run(ctx, Cmd{Name: "systemctl", Args: []string{"cat", "nomad.service"}}); err == nil {
-		return "the nomad service"
-	}
-	return ""
-}
-
 // InstallNomad downloads the pinned Nomad, checks it and places it.
-func (m *Machine) InstallNomad(ctx context.Context) error {
+func (m *Machine) InstallNomad(ctx context.Context, o Owned, save func() error) error {
 	want := nomadSums[m.Arch]
 	if m.NomadSums != nil {
 		want = m.NomadSums[m.Arch]
@@ -89,5 +73,5 @@ func (m *Machine) InstallNomad(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	return m.Write(NomadBinary, program, 0o755)
+	return m.Claim(o, save, NomadBinary, program, 0o755)
 }

@@ -1,12 +1,132 @@
-// Command pane-cluster will be the MCP bridge. It only supports version so far.
+// Command pane-cluster is the MCP bridge that runs inside a Pane.
 package main
 
 import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"log/slog"
 	"os"
+	"os/signal"
+	"path/filepath"
 
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+
+	"github.com/lspaya05/nomad-mcp/internal/bridge"
+	"github.com/lspaya05/nomad-mcp/internal/clock"
+	"github.com/lspaya05/nomad-mcp/internal/contract"
 	"github.com/lspaya05/nomad-mcp/internal/version"
 )
 
+const usage = `usage:
+  pane-cluster bridge --hub URL --credential-file PATH
+  pane-cluster prove --machine NAME --repo NAME --agent claude|codex --revision SHA --branch NAME [--out DIR]
+  pane-cluster version
+`
+
 func main() {
-	os.Exit(version.Main("pane-cluster", os.Args[1:], os.Stdout, os.Stderr))
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	code := run(ctx, os.Args[1:], os.Stdout, os.Stderr)
+	stop()
+	os.Exit(code)
+}
+
+// run returns the exit code. Stdout carries only what a command promises: for
+// bridge that is MCP, so every diagnostic goes to stderr.
+func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
+	var cmd func(context.Context, []string, io.Writer) error
+	if len(args) > 0 {
+		switch args[0] {
+		case "bridge":
+			cmd = serve
+		case "prove":
+			cmd = prove
+		case "version":
+			if len(args) == 1 {
+				fmt.Fprintln(stdout, "pane-cluster", version.Version)
+				return 0
+			}
+		}
+	}
+	if cmd == nil {
+		fmt.Fprint(stderr, usage)
+		return 2
+	}
+	if err := cmd(ctx, args[1:], stderr); err != nil {
+		fmt.Fprintln(stderr, "pane-cluster:", err)
+		return 1
+	}
+	return 0
+}
+
+func parse(f *flag.FlagSet, args []string, stderr io.Writer) error {
+	f.SetOutput(stderr)
+	if err := f.Parse(args); err != nil {
+		return err
+	}
+	if f.NArg() > 0 {
+		return errors.New("unexpected argument " + f.Arg(0))
+	}
+	return nil
+}
+
+func serve(ctx context.Context, args []string, stderr io.Writer) error {
+	f := flag.NewFlagSet("bridge", flag.ContinueOnError)
+	hubURL := f.String("hub", "", "hub URL (https)")
+	credential := f.String("credential-file", "", "file holding this client's token, readable only by you")
+	if err := parse(f, args, stderr); err != nil {
+		return err
+	}
+	scope, err := contract.ScopeFromEnv(os.LookupEnv)
+	if err != nil {
+		return err
+	}
+	token, err := bridge.ReadCredential(*credential)
+	if err != nil {
+		return err
+	}
+	hub, err := bridge.NewHTTPClient(*hubURL, token, scope, nil)
+	if err != nil {
+		return err
+	}
+	root, err := bridge.WorktreeRoot(os.LookupEnv)
+	if err != nil {
+		return err
+	}
+	server := &bridge.Server{Hub: hub, Snapshots: bridge.NewSnapshotBuilder(root), Log: slog.New(slog.NewTextHandler(stderr, nil))}
+	return server.MCP().Run(ctx, &mcp.StdioTransport{})
+}
+
+func prove(ctx context.Context, args []string, stderr io.Writer) error {
+	cfg := bridge.ProveConfig{SessionID: os.Getenv(contract.EnvOrchestrationSessionID), Clock: clock.System{}, Log: stderr}
+	f := flag.NewFlagSet("prove", flag.ContinueOnError)
+	f.StringVar(&cfg.Machine, "machine", "", "machine name from `runpane workspace list`")
+	f.StringVar(&cfg.Repo, "repo", "", "saved repository on that machine")
+	f.StringVar(&cfg.Agent, "agent", "", "claude or codex")
+	f.StringVar(&cfg.Revision, "revision", "", "full commit SHA")
+	f.StringVar(&cfg.Branch, "branch", "", "branch that holds the commit")
+	f.StringVar(&cfg.OutDir, "out", "prove-out", "directory for sanitized command output")
+	if err := parse(f, args, stderr); err != nil {
+		return err
+	}
+	config, err := os.UserConfigDir()
+	if err != nil {
+		return err
+	}
+	cfg.StateDir = filepath.Join(config, "pane-cluster", "prove")
+	var nonce [4]byte
+	if _, err := rand.Read(nonce[:]); err != nil {
+		return err
+	}
+	cfg.Nonce = hex.EncodeToString(nonce[:])
+	runpane, err := bridge.FindRunpane(os.LookupEnv)
+	if err != nil {
+		return err
+	}
+	cfg.Runpane = runpane
+	return bridge.Prove(ctx, cfg)
 }

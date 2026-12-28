@@ -21,7 +21,7 @@ import (
 )
 
 // publicKeys lists the base64 Ed25519 public keys that may sign a release,
-// separated by spaces. It is empty until a person makes a key (see README.md),
+// separated by spaces. It is empty until a person makes a key (see docs/manual-setup.md),
 // and nothing installs or updates while it is.
 const publicKeys = ""
 
@@ -45,7 +45,9 @@ type Manifest struct {
 	Version  string `json:"version"`
 	Protocol int    `json:"protocol"`
 	Go       string `json:"go"`
-	Files    []File `json:"files"`
+	// RunnerImage is the image that test jobs run, as name@sha256:digest.
+	RunnerImage string `json:"runner_image,omitempty"`
+	Files       []File `json:"files"`
 }
 
 // File is one binary of a release.
@@ -78,7 +80,7 @@ func ParseKeys(s string) (Keys, error) {
 }
 
 // ErrNoKey means this build cannot check any release.
-var ErrNoKey = errors.New("this build has no release public key, so it cannot verify a release; see README.md, Releases")
+var ErrNoKey = errors.New("this build has no release public key, so it cannot verify a release; see docs/manual-setup.md, Releases")
 
 // Sign returns the content of the signature file for a manifest.
 func Sign(key ed25519.PrivateKey, manifest []byte) []byte {
@@ -107,6 +109,9 @@ func (keys Keys) Open(manifest, signature []byte) (Manifest, error) {
 	if err := contract.ValidateVersion(m.Version); err != nil {
 		return Manifest{}, fmt.Errorf("manifest version %q: %w", m.Version, err)
 	}
+	if m.RunnerImage != "" && !imageName.MatchString(m.RunnerImage) {
+		return Manifest{}, errors.New("the runner image must be given by digest")
+	}
 	for _, f := range m.Files {
 		if !fileName.MatchString(f.Name) || f.Size <= 0 || f.Size > MaxBinaryBytes || contract.ValidateDigest(f.SHA256) != nil {
 			return Manifest{}, fmt.Errorf("manifest entry %q is not usable", f.Name)
@@ -114,6 +119,9 @@ func (keys Keys) Open(manifest, signature []byte) (Manifest, error) {
 	}
 	return m, nil
 }
+
+// The image is used in a job variable and given to Docker.
+var imageName = regexp.MustCompile(`^[a-z0-9][a-z0-9./:_-]{0,200}@sha256:[0-9a-f]{64}$`)
 
 // A file name is used in a path and a URL.
 var fileName = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,99}$`)

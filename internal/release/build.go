@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -48,10 +49,14 @@ func (t Target) Command(version, out string) (args, env []string) {
 }
 
 // Build builds every target of the module in the current directory into dir and
-// writes the manifest.
-func Build(ctx context.Context, version, dir string, log io.Writer) error {
+// writes the manifest and the two install scripts. runnerImage, which the
+// release workflow has pushed, goes into the manifest.
+func Build(ctx context.Context, version, runnerImage, dir string, log io.Writer) error {
 	if err := contract.ValidateVersion(version); err != nil {
 		return err
+	}
+	if runnerImage != "" && !imageName.MatchString(runnerImage) {
+		return errors.New("the runner image must be given as name@sha256:digest")
 	}
 	goVersion, err := exec.CommandContext(ctx, "go", "env", "GOVERSION").Output()
 	if err != nil {
@@ -60,7 +65,7 @@ func Build(ctx context.Context, version, dir string, log io.Writer) error {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
 	}
-	m := Manifest{Version: version, Protocol: contract.Protocol, Go: strings.TrimSpace(string(goVersion))}
+	m := Manifest{Version: version, Protocol: contract.Protocol, Go: strings.TrimSpace(string(goVersion)), RunnerImage: runnerImage}
 	for _, t := range Targets {
 		out := filepath.Join(dir, t.Name())
 		args, env := t.Command(version, out)
@@ -77,6 +82,9 @@ func Build(ctx context.Context, version, dir string, log io.Writer) error {
 		}
 		m.Files = append(m.Files, f)
 		fmt.Fprintln(log, "built", t.Name(), f.SHA256)
+	}
+	if err := writeScripts(m, dir); err != nil {
+		return err
 	}
 	data, err := m.Encode()
 	if err != nil {

@@ -35,6 +35,10 @@ const usage = `usage:
   hub pin clear [-data DIR] CLIENT
   hub hosts [-data DIR]
   hub version
+  hub setup [-yes]
+  hub invite [-worker]
+  hub uninstall [-yes] [-delete-data]
+  hub doctor
 `
 
 func main() {
@@ -60,6 +64,10 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer, scheduler
 		err = pin(ctx, args[1], args[2:], stderr)
 	case len(args) >= 1 && args[0] == "hosts":
 		err = hosts(ctx, args[1:], stdout, stderr)
+	case len(args) >= 1 && (args[0] == "setup" || args[0] == "invite" || args[0] == "uninstall" || args[0] == "doctor"):
+		err = manage(ctx, args[0], args[1:], stderr)
+	case len(args) >= 1 && args[0] == "invite-store":
+		err = inviteStore(ctx, args[1:], os.Stdin, stderr)
 	case len(args) == 1 && args[0] == "version":
 		return version.Main("hub", args, stdout, stderr)
 	default:

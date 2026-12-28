@@ -20,6 +20,8 @@ type Hub struct {
 
 	// wake asks the Run loop for a pass before its next tick.
 	wake chan struct{}
+	// joins limits failed attempts to redeem an invite.
+	joins limiter
 	// files serializes snapshot writes with cleanup.
 	files sync.Mutex
 

@@ -74,10 +74,12 @@ It shows what it will change, asks once, sets everything up and prints the line 
 curl -fsSL https://github.com/lspaya05/nomad-mcp/releases/latest/download/install.sh | sh -s -- join CODE
 ```
 
-Both steps also register Claude Code and Codex if they are on that machine.
+Both steps also register Claude Code and Codex if they are on that machine, and ask for your password where they need root.
+
+The first download trusts GitHub over HTTPS: the script checks the program it fetches against a hash written into it, and that program checks the signed release, but nothing checks the script. To check a signature before you run anything, [install by hand](docs/manual-setup.md#first-install).
 
 - **Add a computer:** `sudo pane-cluster-hub invite` on the always-on machine prints a new line to paste, also for Windows. Add `--worker` if it should run tests too.
-- **Check:** `pane-cluster doctor`.
-- **Remove:** `pane-cluster uninstall`, and `sudo pane-cluster-hub uninstall` on the always-on machine.
+- **Check:** `pane-cluster doctor`, and `sudo pane-cluster-hub doctor` on the always-on machine.
+- **Remove:** `pane-cluster uninstall`, and `sudo pane-cluster-hub uninstall` on the always-on machine, which keeps the run history and certificates unless you say otherwise.
 
 More: [every step by hand](docs/manual-setup.md), [what is still to be proved](docs/live-test.md), [working on the code](AGENTS.md).

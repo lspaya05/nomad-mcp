@@ -67,6 +67,9 @@ jobs:
       - name: go vet
         if: ${{ !cancelled() }}
         run: go vet ./...
+      - name: shellcheck
+        if: ${{ !cancelled() }}
+        run: shellcheck scripts/install.sh
 
   build:
     strategy:

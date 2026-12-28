@@ -45,6 +45,7 @@ func (h *Hub) Handler() http.Handler {
 		contract.RouteRunnerSnapshot: h.runnerSnapshot,
 		contract.RouteRunnerArtifact: h.runnerArtifact,
 		contract.RouteRunnerResult:   h.runnerResult,
+		contract.RouteJoin:           h.join,
 	} {
 		mux.HandleFunc(route, func(w http.ResponseWriter, r *http.Request) {
 			body, err := f(w, r)

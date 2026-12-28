@@ -20,7 +20,8 @@ import (
 )
 
 const usage = `usage:
-  release build -version vX.Y.Z -out DIR      (run in the repository root)
+  release build -version vX.Y.Z -out DIR [-runner-image NAME@sha256:DIGEST]
+                                           (run in the repository root)
   release keygen -key FILE
   release sign -key FILE -dir DIR
   release verify -dir DIR -public-key KEY
@@ -45,6 +46,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	dir := f.String("dir", "dist", "directory that holds the release files")
 	keyFile := f.String("key", "", "private key file")
 	public := f.String("public-key", "", "base64 public key")
+	image := f.String("runner-image", "", "runner image of the release, as name@sha256:digest")
 	if err := f.Parse(args[1:]); err != nil || f.NArg() != 0 {
 		fmt.Fprint(stderr, usage)
 		return 2
@@ -52,7 +54,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	var err error
 	switch args[0] {
 	case "build":
-		err = release.Build(ctx, *version, *out, stderr)
+		err = release.Build(ctx, *version, *image, *out, stderr)
 	case "keygen":
 		err = keygen(*keyFile, stdout)
 	case "sign":

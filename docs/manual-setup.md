@@ -292,7 +292,23 @@ This needs a published release and a build that holds its public key. Neither ex
 
 ### First install
 
-First do [step 9](#9-one-credential-per-client) on the Pi (`client add`); `install` asks for the token it prints and stores it. Download into one empty folder, from the release: `manifest.json`, `manifest.json.sig` and the `pane-cluster_OS_ARCH` file for this machine.
+The [two lines in the README](../README.md#setup) run `install.sh` or `install.ps1` from the latest release. Each downloads one program, compares it with the SHA-256 written into the script when the release was built, and runs it. The program then checks the signed manifest against its built-in key, and its own bytes against the manifest, before it changes anything or spends a code. **Nothing checks the script itself: that first step trusts GitHub over HTTPS.**
+
+What they run, if you want to read about it first:
+
+| Command | Does |
+|---|---|
+| `pane-cluster-hub setup` | steps 2 to 8 and 10 on the Pi, after listing what it will create and asking once. It refuses, changing nothing, if there is a Nomad it did not install, port 8444 is in use, or the tailnet has HTTPS certificates off. Running it again continues after a failure |
+| `pane-cluster-hub invite [--worker]` | makes a client credential, and for a worker its Nomad certificate, and prints a line with a code that works once, within 15 minutes |
+| `pane-cluster join CODE` | installs and registers the bridge and turns on updates; for a worker also sets up Docker (asking first) and the Nomad client, keeping a quarter of the memory (4 to 8 GB) for Pane |
+
+The runner image comes from GitHub's registry by the digest in the signed manifest, not from a registry on the worker. `hub` puts the CA key and the management token in `/var/lib/pane-cluster-root`, which only root reads. The certificates last a year; `sudo pane-cluster-hub doctor` warns a month before. **Removing a worker does not revoke its certificate**: until it expires, a copy of its key could join Nomad again from your tailnet.
+
+`pane-cluster uninstall` and `sudo pane-cluster-hub uninstall` undo them. Docker and the runner image stay.
+
+#### Checking the release yourself
+
+To run nothing that you have not verified, skip the scripts. First do [step 9](#9-one-credential-per-client) on the Pi (`client add`); `install` asks for the token it prints and stores it. Download into one empty folder, from the release: `manifest.json`, `manifest.json.sig` and the `pane-cluster_OS_ARCH` file for this machine.
 
 **Check the download before running it.** The program verifies the release with its own built-in key, which says nothing about a program someone else gave you. In a clone of this repository, with the public key you keep:
 
@@ -369,16 +385,19 @@ It prints the public key. Put that in `publicKeys` in `internal/release/release.
 
 ### Making a release
 
-1. On GitHub: Actions → Release → Run workflow, with a version such as `v0.1.0`. It creates a **draft** with the unsigned files.
+1. On GitHub: Actions → Release → Run workflow, with a version such as `v0.1.0`. It pushes the runner image to `ghcr.io` and creates a **draft** with the unsigned files. A new GitHub package can be private: make `pane-cluster-go-runner` public once, or workers cannot pull it.
 2. Rebuild the same commit yourself and compare. The builds are reproducible, so with the same Go version the manifest is identical:
 
 ```sh
 git checkout COMMIT
-GOTOOLCHAIN=go1.26.12 go run ./cmd/release build -version v0.1.0 -out dist
-gh release download v0.1.0 -p manifest.json -O - | diff - dist/manifest.json
+IMAGE=$(gh release download v0.1.0 -p manifest.json -O - | jq -er .runner_image)
+GOTOOLCHAIN=go1.26.12 go run ./cmd/release build -version v0.1.0 -runner-image "$IMAGE" -out dist
+for f in manifest.json install.sh install.ps1; do
+  gh release download v0.1.0 -p $f -O - | diff - dist/$f
+done
 ```
 
-If `diff` prints anything, do not sign.
+If `diff` prints anything, do not sign. The runner image is the one thing you cannot rebuild to the same digest: your signature vouches for what the workflow built. `IMAGE` must start with `ghcr.io/lspaya05/pane-cluster-go-runner@sha256:`.
 
 3. Sign your own build's manifest, which is the same bytes, and publish:
 

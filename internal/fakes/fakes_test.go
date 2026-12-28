@@ -307,3 +307,37 @@ func TestHubClientSetState(t *testing.T) {
 	}
 	wantCode(t, h.SetState(run.RunID, contract.StateRunning, ""), contract.CodeRunFinished)
 }
+
+func TestSchedulerDisconnectAndReconnectOnlyInTheirStates(t *testing.T) {
+	t.Parallel()
+	for name, tc := range map[string]struct {
+		arrange func(*fakes.Scheduler, string)
+		act     func(*fakes.Scheduler, string)
+		want    hub.ChildState
+	}{
+		"disconnect queued":  {nil, (*fakes.Scheduler).Disconnect, hub.ChildQueued},
+		"disconnect exited":  {func(s *fakes.Scheduler, id string) { s.AddCapacity(); s.Exit(id, "") }, (*fakes.Scheduler).Disconnect, hub.ChildExited},
+		"disconnect lost":    {func(s *fakes.Scheduler, id string) { s.LoseAllocation(id, "") }, (*fakes.Scheduler).Disconnect, hub.ChildLost},
+		"disconnect running": {func(s *fakes.Scheduler, _ string) { s.AddCapacity() }, (*fakes.Scheduler).Disconnect, hub.ChildDisconnected},
+		"reconnect queued":   {nil, (*fakes.Scheduler).Reconnect, hub.ChildQueued},
+		"reconnect exited":   {func(s *fakes.Scheduler, id string) { s.AddCapacity(); s.Exit(id, "") }, (*fakes.Scheduler).Reconnect, hub.ChildExited},
+		"reconnect lost":     {func(s *fakes.Scheduler, id string) { s.LoseAllocation(id, "") }, (*fakes.Scheduler).Reconnect, hub.ChildLost},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			s := fakes.NewScheduler()
+			s.SetNoCapacity("full")
+			id, err := s.Dispatch(t.Context(), hub.Dispatch{RunID: "r"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.arrange != nil {
+				tc.arrange(s, id)
+			}
+			tc.act(s, id)
+			if o, err := s.Observe(t.Context(), id); err != nil || o.State != tc.want {
+				t.Errorf("state = %q (%v), want %q", o.State, err, tc.want)
+			}
+		})
+	}
+}

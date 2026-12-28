@@ -1,12 +1,192 @@
-// Command hub will serve runs to bridges and runners. It only supports version so far.
+// Command hub records runs, dispatches them and serves bridges and runners.
 package main
 
 import (
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"log/slog"
+	"net"
+	"net/http"
 	"os"
+	"os/signal"
+	"path/filepath"
+	"syscall"
+	"time"
 
+	"github.com/lspaya05/nomad-mcp/internal/clock"
+	"github.com/lspaya05/nomad-mcp/internal/hub"
 	"github.com/lspaya05/nomad-mcp/internal/version"
 )
 
+// defaultListen is loopback only: the hub is reached through a TLS proxy such as
+// tailscale serve.
+const defaultListen = "127.0.0.1:8780"
+
+const usage = `usage:
+  hub serve [-data DIR] [-config FILE] [-listen ADDR]
+  hub client add [-data DIR] NAME
+  hub client revoke [-data DIR] NAME
+  hub version
+`
+
+// newScheduler builds the scheduler that serve uses. Integration fills it in with
+// internal/nomad.
+var newScheduler = func() (hub.Scheduler, error) {
+	return nil, errors.New("this build has no scheduler yet")
+}
+
 func main() {
-	os.Exit(version.Main("hub", os.Args[1:], os.Stdout, os.Stderr))
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	code := run(ctx, os.Args[1:], os.Stdout, os.Stderr, newScheduler)
+	stop()
+	os.Exit(code)
+}
+
+var errUsage = errors.New("usage")
+
+func run(ctx context.Context, args []string, stdout, stderr io.Writer, scheduler func() (hub.Scheduler, error)) int {
+	var err error
+	switch {
+	case len(args) >= 1 && args[0] == "serve":
+		err = serve(ctx, args[1:], stderr, scheduler)
+	case len(args) >= 2 && args[0] == "client" && (args[1] == "add" || args[1] == "revoke"):
+		err = client(ctx, args[1], args[2:], stdout, stderr)
+	case len(args) == 1 && args[0] == "version":
+		return version.Main("hub", args, stdout, stderr)
+	default:
+		err = errUsage
+	}
+	switch {
+	case errors.Is(err, errUsage):
+		fmt.Fprint(stderr, usage)
+		return 2
+	case err != nil:
+		fmt.Fprintln(stderr, "hub:", err)
+		return 1
+	}
+	return 0
+}
+
+// flags parses a command's flags, including -data, which every command takes.
+func flags(f *flag.FlagSet, args []string, stderr io.Writer) (dataDir string, err error) {
+	f.SetOutput(stderr)
+	def := ""
+	if dir, err := os.UserConfigDir(); err == nil {
+		def = filepath.Join(dir, "pane-cluster-hub")
+	}
+	f.StringVar(&dataDir, "data", def, "data directory")
+	if err := f.Parse(args); err != nil {
+		return "", errUsage
+	}
+	if dataDir == "" {
+		return "", errors.New("set -data: there is no default data directory here")
+	}
+	return dataDir, nil
+}
+
+func client(ctx context.Context, verb string, args []string, stdout, stderr io.Writer) error {
+	f := flag.NewFlagSet("client "+verb, flag.ContinueOnError)
+	dir, err := flags(f, args, stderr)
+	if err != nil {
+		return err
+	}
+	if f.NArg() != 1 {
+		return errUsage
+	}
+	store, err := hub.OpenStore(ctx, dir)
+	if err != nil {
+		return err
+	}
+	defer store.Close()
+	if verb == "revoke" {
+		return store.RevokeClient(ctx, f.Arg(0))
+	}
+	token, err := store.AddClient(ctx, f.Arg(0))
+	if err != nil {
+		return err
+	}
+	fmt.Fprintln(stderr, "This credential is shown only once:")
+	fmt.Fprintln(stdout, token)
+	return nil
+}
+
+func serve(ctx context.Context, args []string, stderr io.Writer, scheduler func() (hub.Scheduler, error)) error {
+	f := flag.NewFlagSet("serve", flag.ContinueOnError)
+	config := f.String("config", "", "policy file (default policy.json in the data directory)")
+	listen := f.String("listen", defaultListen, "address to listen on")
+	dir, err := flags(f, args, stderr)
+	if err != nil {
+		return err
+	}
+	if f.NArg() != 0 {
+		return errUsage
+	}
+	if *config == "" {
+		*config = filepath.Join(dir, "policy.json")
+	}
+	data, err := os.ReadFile(*config)
+	if err != nil {
+		return err
+	}
+	policy, err := hub.ParsePolicy(data)
+	if err != nil {
+		return err
+	}
+	sched, err := scheduler()
+	if err != nil {
+		return err
+	}
+	store, err := hub.OpenStore(ctx, dir)
+	if err != nil {
+		return err
+	}
+	defer store.Close()
+	// Listening first makes a second server fail before it touches any run.
+	listener, err := new(net.ListenConfig).Listen(ctx, "tcp", *listen)
+	if err != nil {
+		return err
+	}
+	defer listener.Close()
+	if err := store.RemovePartialUploads(); err != nil {
+		return err
+	}
+
+	log := slog.New(slog.NewTextHandler(stderr, nil))
+	h := hub.New(store, policy, sched, clock.System{}, log)
+	ctx, cancel := context.WithCancel(ctx)
+	driven := make(chan struct{})
+	go func() {
+		defer close(driven)
+		h.Run(ctx)
+	}()
+	log.Info("listening", "addr", listener.Addr().String())
+	err = serveUntil(ctx, hub.NewServer(*listen, h.Handler()), listener)
+	cancel()
+	<-driven
+	return err
+}
+
+// serveUntil serves until ctx ends, then shuts down.
+func serveUntil(ctx context.Context, server *http.Server, listener net.Listener) error {
+	// Ending ctx also ends the status waits, so shutdown does not sit them out.
+	server.BaseContext = func(net.Listener) context.Context { return ctx }
+	served := make(chan error, 1)
+	go func() { served <- server.Serve(listener) }()
+
+	var err error
+	select {
+	case err = <-served:
+	case <-ctx.Done():
+		shutdown, done := context.WithTimeout(context.Background(), 30*time.Second)
+		defer done()
+		err = server.Shutdown(shutdown)
+		<-served
+	}
+	if errors.Is(err, http.ErrServerClosed) {
+		return nil
+	}
+	return err
 }

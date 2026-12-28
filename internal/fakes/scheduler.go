@@ -199,15 +199,23 @@ func (s *Scheduler) LoseAllocation(childJobID, reason string) {
 }
 
 // Disconnect makes a running child's machine unreachable until Reconnect. A Stop
-// takes effect only after that.
+// takes effect only after that. A child that is not running is left alone.
 func (s *Scheduler) Disconnect(childJobID string) {
-	s.set(func() { s.children[childJobID].State = hub.ChildDisconnected })
+	s.set(func() {
+		if c := s.children[childJobID]; c.State == hub.ChildRunning {
+			c.State = hub.ChildDisconnected
+		}
+	})
 }
 
-// Reconnect ends Disconnect. The child runs again, or exits if it was stopped.
+// Reconnect ends Disconnect. The child runs again, or exits if it was stopped. A
+// child that is not disconnected is left alone.
 func (s *Scheduler) Reconnect(childJobID string) {
 	s.set(func() {
 		c := s.children[childJobID]
+		if c.State != hub.ChildDisconnected {
+			return
+		}
 		c.State = hub.ChildRunning
 		if c.stopping && !s.holdExits {
 			c.exit("")

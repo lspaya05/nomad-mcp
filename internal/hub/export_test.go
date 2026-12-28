@@ -36,3 +36,6 @@ func (s *Store) SetSchemaVersion(ctx context.Context, v int) error {
 func (h *Hub) Bind(ctx context.Context, runID, allocationID string) error {
 	return h.store.bind(ctx, &run{ID: runID}, allocationID)
 }
+
+// FirstMigration makes a database as the first hub did.
+var FirstMigration = migrations[0]

@@ -114,35 +114,34 @@ func TestPinsProtocolAndStaleHosts(t *testing.T) {
 	}
 }
 
-// A database from the previous schema is copied aside before the migration.
+// A database from the first schema is copied aside before the migration.
 func TestBackupBeforeMigration(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()
-	dir := t.TempDir()
-	store, err := hub.OpenStore(ctx, dir)
+	fresh := t.TempDir()
+	store, err := hub.OpenStore(ctx, fresh)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := store.AddClient(ctx, "kept"); err != nil {
-		t.Fatal(err)
-	}
 	store.Close()
-	if found, _ := filepath.Glob(filepath.Join(dir, "*.bak")); len(found) != 0 {
+	if found, _ := filepath.Glob(filepath.Join(fresh, "*.bak")); len(found) != 0 {
 		t.Fatalf("a new database was backed up: %v", found)
 	}
-	exec := func(path string, statements ...string) {
-		db, err := sql.Open("sqlite", path)
-		if err != nil {
+
+	dir := t.TempDir()
+	db1, err := sql.Open("sqlite", filepath.Join(dir, "hub.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, statement := range []string{hub.FirstMigration, "PRAGMA user_version = 1",
+		"INSERT INTO clients (name, token_hash) VALUES ('kept', x'00')"} {
+		if _, err := db1.ExecContext(ctx, statement); err != nil {
 			t.Fatal(err)
 		}
-		defer db.Close()
-		for _, s := range statements {
-			if _, err := db.ExecContext(ctx, s); err != nil {
-				t.Fatal(err)
-			}
-		}
 	}
-	exec(filepath.Join(dir, "hub.db"), "DROP TABLE hosts", "PRAGMA user_version = 1")
+	if err := db1.Close(); err != nil {
+		t.Fatal(err)
+	}
 
 	store, err = hub.OpenStore(ctx, dir)
 	if err != nil {

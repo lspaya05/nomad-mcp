@@ -1,0 +1,14 @@
+/bin/
+/dist/
+*.exe
+*.test
+*.out
+*.db
+*.db-shm
+*.db-wal
+.env
+.env.*
+*.pem
+*.key
+/.pane/
+/worktrees/

@@ -27,6 +27,7 @@ var httpStatus = map[Code]int{
 	CodeNotFound:         404,
 	CodeRequestConflict:  409,
 	CodeRunFinished:      409,
+	CodeClaimRefused:     409,
 	CodeSnapshotMissing:  412,
 	CodeSnapshotTooLarge: 413,
 	CodeArtifactTooLarge: 413,

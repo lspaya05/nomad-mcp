@@ -25,6 +25,7 @@ type Scheduler struct {
 	failNext   map[Method]error
 	noCapacity string // non-empty means no capacity
 	holdExits  bool
+	node       string // where children are placed
 }
 
 // Method names a Scheduler method for FailNext.
@@ -44,7 +45,7 @@ type child struct {
 }
 
 func NewScheduler() *Scheduler {
-	return &Scheduler{children: map[string]*child{}, byRun: map[string]string{}, failNext: map[Method]error{}}
+	return &Scheduler{children: map[string]*child{}, byRun: map[string]string{}, failNext: map[Method]error{}, node: "node-1"}
 }
 
 // begin locks the fake. The caller must unlock it, also after an error.
@@ -70,7 +71,7 @@ func (s *Scheduler) Dispatch(ctx context.Context, d hub.Dispatch) (string, error
 		id = fmt.Sprintf("child-%d", s.created)
 		c := &child{Observation: hub.Observation{ChildJobID: id, State: hub.ChildQueued, Reason: s.noCapacity}}
 		if s.noCapacity == "" {
-			c.place()
+			c.place(s.node)
 		}
 		s.children[id], s.byRun[d.RunID] = c, id
 	}
@@ -81,8 +82,8 @@ func (s *Scheduler) Dispatch(ctx context.Context, d hub.Dispatch) (string, error
 	return id, nil
 }
 
-func (c *child) place() {
-	c.State, c.Reason, c.AllocationID = hub.ChildRunning, "", "alloc-"+c.ChildJobID
+func (c *child) place(node string) {
+	c.State, c.Reason, c.AllocationID, c.NodeID = hub.ChildRunning, "", "alloc-"+c.ChildJobID, node
 }
 
 func (s *Scheduler) FindChild(ctx context.Context, runID string) (string, error) {
@@ -163,11 +164,14 @@ func (s *Scheduler) AddCapacity() {
 		s.noCapacity = ""
 		for _, c := range s.children {
 			if c.State == hub.ChildQueued {
-				c.place()
+				c.place(s.node)
 			}
 		}
 	})
 }
+
+// SetNode places later children on this node instead of "node-1".
+func (s *Scheduler) SetNode(node string) { s.set(func() { s.node = node }) }
 
 // HoldExits makes stopped children keep running until ReleaseExits.
 func (s *Scheduler) HoldExits() { s.set(func() { s.holdExits = true }) }

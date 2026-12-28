@@ -18,6 +18,12 @@ client {
   enabled = true
   servers = ["PI_TAILNET_IP:4647"]
 
+  # For spawn only: marks this worker as one that runs Pane, so that
+  # reservations are placed on it (jobs/reserve.nomad.hcl).
+  # meta {
+  #   pane_worker = "true"
+  # }
+
   # Kept free for Pane, its agents and the desktop. MHz and MiB.
   reserved {
     cpu    = 2000

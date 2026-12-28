@@ -18,6 +18,9 @@ type Hub struct {
 	clock     clock.Clock
 	log       *slog.Logger
 
+	// nodes is set when spawn may be used.
+	nodes Nodes
+
 	// wake asks the Run loop for a pass before its next tick.
 	wake chan struct{}
 	// ServerCertExpiry is when the hub's own certificates stop working, if known.

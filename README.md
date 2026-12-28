@@ -43,11 +43,8 @@ The agent gets four tools: `run`, `status`, `result` and `cancel`.
 - **Safe to retry.** Repeating a request with unchanged files returns the same run instead of starting another.
 - **Queues work.** Each computer has up to 2 runs active at once; more wait. A run asks for 4 GB or 16 GB of memory.
 - **Stays in your tailnet.** The hub is not on the public internet, and each computer has its own credential that you can revoke.
-
-In review, not merged yet:
-
-- **Signed updates** ([#7](https://github.com/lspaya05/nomad-mcp/pull/7)). The hub decides which version each computer runs.
-- **`spawn`** ([#6](https://github.com/lspaya05/nomad-mcp/pull/6)). Starts a new agent in a Pane on another machine. Off by default.
+- **Signed updates.** The hub decides which version each computer runs.
+- **`spawn`, off by default.** Starts a new agent in a Pane on another machine. It is built but not proven on real machines; [turning it on](docs/manual-setup.md#spawn).
 
 Limits: only Go, with a 30 minute limit per run and 64 MiB per compressed snapshot. The container has no C compiler. Tested code can reach your network from the worker, so run only code you trust. [More limits](docs/manual-setup.md#limits).
 

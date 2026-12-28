@@ -70,6 +70,7 @@ const (
 type Observation struct {
 	ChildJobID   string
 	AllocationID string // empty until placed
+	NodeID       string // where the allocation is, empty until placed
 	State        ChildState
 	// Reason says why the child is queued, exited or lost, if known: for example
 	// no capacity, out of memory or a failed image pull. The hub passes it on as

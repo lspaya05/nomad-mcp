@@ -55,7 +55,7 @@ func TestRepliesStayWithinBudget(t *testing.T) {
 			}
 			check("run", RenderRun(RunResponse{testRunID, StateDispatching, true, math.MaxInt, ptr(math.MaxInt)}), MaxAckReply)
 			check("cancel", RenderCancel(CancelResponse{testRunID, StateCanceling}), MaxAckReply)
-			check("status", RenderStatus(StatusResponse{testRunID, StateQueued, s, math.MaxInt64}), MaxStatusReply)
+			check("status", RenderStatus(StatusResponse{testRunID, StateQueued, s, math.MaxInt64, nil}), MaxStatusReply)
 			check("error", RenderError(NewError(CodeSnapshotMismatch, s)), MaxStatusReply)
 			for _, st := range allStates {
 				max := MaxFailureReply
@@ -94,7 +94,7 @@ func TestRenderText(t *testing.T) {
 	for name, c := range map[string]struct{ got, want string }{
 		"run": {RenderRun(RunResponse{RunID: testRunID, State: StatePending, Existing: true, Excluded: 2}),
 			"run " + testRunID + " pending (existing)\nsnapshot left out 2 files"},
-		"status": {RenderStatus(StatusResponse{testRunID, StateQueued, "no node has\n16 GB", 61000}),
+		"status": {RenderStatus(StatusResponse{testRunID, StateQueued, "no node has\n16 GB", 61000, nil}),
 			"run " + testRunID + " queued 1m1s\nreason: no node has 16 GB"},
 		"unfinished": {RenderResult(ResultResponse{RunID: testRunID, State: StateRunning}),
 			"run " + testRunID + " running, not finished"},

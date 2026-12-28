@@ -5,6 +5,9 @@ Description=Pane Cluster hub
 Wants=network-online.target
 After=network-online.target nomad.service
 
+# Spawn is off unless the policy turns it on. To turn it on, also add this line
+# to ExecStart, before -nomad-token-file (docs/manual-setup.md, "Spawn"):
+#   -nomad-node-token-file /etc/pane-cluster-hub/nomad-node.token \
 [Service]
 User=pane-cluster
 Group=pane-cluster

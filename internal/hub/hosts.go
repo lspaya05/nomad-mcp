@@ -41,6 +41,13 @@ func (s *Store) backup(ctx context.Context, path string) error {
 	if version == 0 || version >= len(migrations) {
 		return nil
 	}
+	return s.copyAside(ctx, path, version)
+}
+
+// copyAside copies the database, which was at version when last read. Another
+// process may have migrated it since: that copy is discarded, and the one that
+// process made stands.
+func (s *Store) copyAside(ctx context.Context, path string, version int) error {
 	final := fmt.Sprintf("%s.v%d.bak", path, version)
 	// Two processes may open the store at once, so each writes its own copy.
 	tmp := fmt.Sprintf("%s.%d.tmp", final, os.Getpid())
@@ -56,7 +63,21 @@ func (s *Store) backup(ctx context.Context, path string) error {
 	if _, err := s.db.ExecContext(ctx, "VACUUM INTO ?", tmp); err != nil {
 		return fmt.Errorf("back up before the migration: %w", err)
 	}
+	copied, err := userVersion(ctx, tmp)
+	if err != nil || copied != version {
+		return err
+	}
 	return os.Rename(tmp, final)
+}
+
+func userVersion(ctx context.Context, path string) (version int, err error) {
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		return 0, err
+	}
+	defer db.Close()
+	err = db.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version)
+	return version, err
 }
 
 // SetPin approves a release for a client. An empty version removes the pin.

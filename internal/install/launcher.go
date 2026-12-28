@@ -33,7 +33,11 @@ type pointer struct {
 
 func readPointer(dir string) (pointer, error) {
 	var p pointer
-	data, err := os.ReadFile(filepath.Join(dir, pointerName))
+	var data []byte
+	err := persist(func() (err error) {
+		data, err = os.ReadFile(filepath.Join(dir, pointerName))
+		return err
+	})
 	if err != nil {
 		return p, err
 	}
@@ -107,9 +111,12 @@ func (e *Env) lock() (unlock func(), err error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := lockFile(f, false, true); err != nil {
-		f.Close()
-		return nil, err
+	if lockFile(f, false, false) != nil {
+		fmt.Fprintln(e.Out, "waiting for another pane-cluster command to finish")
+		if err := lockFile(f, false, true); err != nil {
+			f.Close()
+			return nil, err
+		}
 	}
 	return func() { f.Close() }, nil
 }

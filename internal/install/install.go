@@ -28,8 +28,11 @@ type record struct {
 	TokenCreated bool                  `json:"token_created,omitempty"`
 	Clients      map[string]registered `json:"clients,omitempty"`
 	// Skills maps each skill file to the SHA-256 of what was written there.
-	Skills   map[string]string `json:"skills,omitempty"`
-	Schedule bool              `json:"schedule,omitempty"`
+	Skills map[string]string `json:"skills,omitempty"`
+	// Schedule means the schedule is ours to remove, and is set before anything
+	// of it is written. Scheduled means setting it up finished.
+	Schedule  bool `json:"schedule,omitempty"`
+	Scheduled bool `json:"scheduled,omitempty"`
 }
 
 type registered struct {
@@ -92,9 +95,9 @@ type Options struct {
 // again changes nothing.
 func (e *Env) Install(ctx context.Context, o Options) error {
 	// Everything that can refuse is checked before anything is written.
-	v, err := e.open(ctx, dirSource(o.Package), "")
+	src, v, err := e.openPackage(ctx, o.Package)
 	if err == nil {
-		err = verifyFile(ctx, dirSource(o.Package), v.file)
+		err = verifyFile(ctx, src, v.file)
 	}
 	if err != nil {
 		return fmt.Errorf("package in %s: %w", o.Package, err)
@@ -147,7 +150,7 @@ func (e *Env) Install(ctx context.Context, o Options) error {
 		return err
 	}
 	e.removeStaging()
-	if err := e.stage(ctx, dirSource(o.Package), v); err != nil {
+	if err := e.stage(ctx, src, v); err != nil {
 		return err
 	}
 	// The launcher is a copy of the first version installed, and stays: it only

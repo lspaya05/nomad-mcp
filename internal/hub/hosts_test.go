@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -166,5 +167,33 @@ func TestBackupBeforeMigration(t *testing.T) {
 	}
 	if version != 1 || clients != 1 || hosts != 0 {
 		t.Errorf("backup: version %d, %d clients, %d hosts tables", version, clients, hosts)
+	}
+}
+
+// A hub that migrates while another process is backing up must not leave that
+// process writing the new schema over the old one's copy.
+func TestBackupAfterAnotherProcessMigrated(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	dir := t.TempDir()
+	store, err := hub.OpenStore(ctx, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { store.Close() })
+	path := filepath.Join(dir, "hub.db")
+	good := path + ".v1.bak"
+	if err := os.WriteFile(good, []byte("the other process's copy"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// Version 1 was read, and the database is already newer.
+	if err := store.CopyAside(ctx, path, 1); err != nil {
+		t.Fatal(err)
+	}
+	if data, err := os.ReadFile(good); err != nil || string(data) != "the other process's copy" {
+		t.Errorf("the backup was replaced: %v", err)
+	}
+	if left, _ := filepath.Glob(filepath.Join(dir, "*.tmp")); len(left) != 0 {
+		t.Errorf("left behind: %v", left)
 	}
 }

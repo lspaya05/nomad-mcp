@@ -305,6 +305,8 @@ First do [step 9](#9-one-credential-per-client) on the Pi (`client add`); `insta
 go run ./cmd/release verify -dir FOLDER -public-key PUBLIC_KEY
 ```
 
+It prints `checked NAME` for each program: the one you are about to run must be among them.
+
 Then, in that folder:
 
 ```sh

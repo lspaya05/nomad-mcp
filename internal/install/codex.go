@@ -59,23 +59,53 @@ func (c *codexFile) entry(name string) (map[string]any, bool, error) {
 
 var errHandWritten = errors.New("its [mcp_servers.NAME] table is written in a way that cannot be edited safely; change it by hand")
 
-// without returns the file with a server's table removed, and where it was.
+var byteOrderMark = []byte("\ufeff")
+
+// without returns the file with every table of a server removed, and where the
+// first one was. A server's settings may be spread over several, such as a
+// per-tool subtable further down.
 func (c *codexFile) without(name string) (out []byte, at int, err error) {
 	q := regexp.QuoteMeta(name)
 	header := regexp.MustCompile(`^\s*\[\s*mcp_servers\s*\.\s*(?:` + q + `|"` + q + `"|'` + q + `')\s*(?:\.[^\]]*)?\]\s*(?:#.*)?\r?\n?$`)
-	lines := bytes.SplitAfter(c.data, []byte("\n"))
+	// A mark before the first header would hide it.
+	data, marked := bytes.CutPrefix(c.data, byteOrderMark)
+	at = -1
+	for {
+		next, from, ok := c.cut(data, name, header)
+		if !ok {
+			break
+		}
+		data = next
+		if at < 0 || from < at {
+			at = from
+		}
+	}
 	want := maps.Clone(c.servers)
 	delete(want, name)
-	// A line that looks like the header, or like the next table, may be inside a
-	// string or an array, so try each pair until the rest of the file means what it
-	// did.
+	if marked {
+		data = slices.Concat(byteOrderMark, data)
+		at += len(byteOrderMark)
+	}
+	if at < 0 || !c.unchangedBut(data, want) {
+		return nil, 0, errHandWritten
+	}
+	return data, at, nil
+}
+
+// cut removes one table of the server from data. A line that looks like its
+// header, or like the next table, may be inside a string or an array, so each
+// pair is tried until everything but this server means what it did.
+func (c *codexFile) cut(data []byte, name string, header *regexp.Regexp) (out []byte, at int, ok bool) {
+	others := maps.Clone(c.servers)
+	delete(others, name)
+	lines := bytes.SplitAfter(data, []byte("\n"))
 	for start := range lines {
 		if !header.Match(lines[start]) {
 			continue
 		}
 		for end := start + 1; end <= len(lines); end++ {
 			if end < len(lines) {
-				if t := bytes.TrimSpace(lines[end]); len(t) == 0 || t[0] != '[' || header.Match(lines[end]) {
+				if t := bytes.TrimSpace(lines[end]); len(t) == 0 || t[0] != '[' {
 					continue
 				}
 			}
@@ -93,20 +123,27 @@ func (c *codexFile) without(name string) (out []byte, at int, err error) {
 				head = bytes.TrimSuffix(bytes.TrimSuffix(head, []byte("\n")), []byte("\r"))
 			}
 			candidate := append(slices.Clip(head), tail...)
-			if c.unchangedBut(candidate, want) {
-				return candidate, len(head), nil
+			if got, err := decodeTOML(candidate); err == nil {
+				if m, isTable := got[tomlServers].(map[string]any); isTable {
+					delete(m, name)
+				}
+				if c.sameButServers(got, others) {
+					return candidate, len(head), true
+				}
 			}
 		}
 	}
-	return nil, 0, errHandWritten
+	return nil, 0, false
 }
 
 // unchangedBut reports whether data means the original with other servers.
 func (c *codexFile) unchangedBut(data []byte, servers map[string]any) bool {
 	got, err := decodeTOML(data)
-	if err != nil {
-		return false
-	}
+	return err == nil && c.sameButServers(got, servers)
+}
+
+// sameButServers reports whether got is the original with other servers.
+func (c *codexFile) sameButServers(got map[string]any, servers map[string]any) bool {
 	// An empty mcp_servers is the same as none.
 	clean := func(doc map[string]any) map[string]any {
 		doc = maps.Clone(doc)
@@ -141,7 +178,7 @@ func (c *codexFile) with(name string, entry map[string]any) ([]byte, error) {
 		out = splice(base, at, at, []byte(block.String()+"\n"))
 	} else {
 		out = slices.Clip(base)
-		if len(out) > 0 {
+		if len(out) > 0 && !bytes.Equal(out, byteOrderMark) {
 			if out[len(out)-1] != '\n' {
 				out = append(out, '\n')
 			}

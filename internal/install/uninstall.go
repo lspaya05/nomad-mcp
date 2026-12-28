@@ -42,7 +42,14 @@ func (e *Env) Uninstall(ctx context.Context) error {
 		}
 	}
 	if rec.Schedule {
-		if err := e.unschedule(ctx); err != nil {
+		// Without a completed schedule there may be nothing to stop, and no user
+		// bus to ask.
+		if err := e.unschedule(ctx, rec.Scheduled); err != nil {
+			return err
+		}
+		// Recorded at once, so a later install schedules again.
+		rec.Schedule, rec.Scheduled = false, false
+		if err := e.writeRecord(rec); err != nil {
 			return err
 		}
 	}
@@ -94,10 +101,24 @@ func (e *Env) Uninstall(ctx context.Context) error {
 		return err
 	}
 	for _, d := range entries {
-		dir := e.versionDir(d.Name())
-		if inUse(dir) {
+		if dir := e.versionDir(d.Name()); inUse(dir) {
 			fmt.Fprintln(e.Out, "kept, because a tab runs it:", dir)
 			busy = true
+		}
+	}
+	// While anything stays, so does the version the launcher starts, which is how
+	// the person runs uninstall again.
+	current := ""
+	if busy {
+		p, err := readPointer(filepath.Join(e.Root(), dirBin))
+		if err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return err
+		}
+		current = p.Current
+	}
+	for _, d := range entries {
+		dir := e.versionDir(d.Name())
+		if d.Name() == current || inUse(dir) {
 			continue
 		}
 		if err := removeProgram(filepath.Join(dir, e.exe())); err != nil {

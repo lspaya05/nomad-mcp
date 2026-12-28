@@ -116,7 +116,7 @@ func sign(keyFile, dir string, stdout io.Writer) error {
 	if err != nil {
 		return err
 	}
-	if err := checkFiles(m, dir); err != nil {
+	if err := checkFiles(m, dir, stdout); err != nil {
 		return err
 	}
 	if err := os.WriteFile(filepath.Join(dir, release.SignatureName), signature, 0o644); err != nil {
@@ -143,21 +143,36 @@ func verify(dir, public string, stdout io.Writer) error {
 	if err != nil {
 		return err
 	}
-	if err := checkFiles(m, dir); err != nil {
+	if err := checkFiles(m, dir, stdout); err != nil {
 		return err
 	}
 	fmt.Fprintln(stdout, "verified", m.Version, release.Digest(manifest))
 	return nil
 }
 
-// checkFiles checks every listed file that is in dir, and that at least one is.
-func checkFiles(m release.Manifest, dir string) error {
-	found := 0
+// checkFiles checks every listed file that is in dir, and that at least one is,
+// and names each one. A file that looks like a program of ours and is not listed,
+// such as a second download saved under another name, fails: a person is about to
+// run something from this folder.
+func checkFiles(m release.Manifest, dir string, stdout io.Writer) error {
+	listed := map[string]release.File{}
 	for _, f := range m.Files {
-		file, err := os.Open(filepath.Join(dir, f.Name))
-		if errors.Is(err, os.ErrNotExist) {
+		listed[f.Name] = f
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return err
+	}
+	found := 0
+	for _, entry := range entries {
+		f, ok := listed[entry.Name()]
+		if !ok {
+			if strings.HasPrefix(strings.ToLower(entry.Name()), release.Bridge) {
+				return fmt.Errorf("%s is not a file of release %s; do not run it", entry.Name(), m.Version)
+			}
 			continue
 		}
+		file, err := os.Open(filepath.Join(dir, f.Name))
 		if err != nil {
 			return err
 		}
@@ -166,6 +181,7 @@ func checkFiles(m release.Manifest, dir string) error {
 		if err != nil {
 			return err
 		}
+		fmt.Fprintln(stdout, "checked", f.Name)
 		found++
 	}
 	if found == 0 {

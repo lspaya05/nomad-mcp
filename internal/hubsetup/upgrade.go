@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
+	"path/filepath"
 	"regexp"
 	"strings"
 
@@ -102,6 +103,16 @@ func (s *Setup) copyDatabase(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	// A run that was killed left its folder behind.
+	old, err := filepath.Glob(s.M.Path("/tmp") + "/pane-cluster-copy-*")
+	if err != nil {
+		return err
+	}
+	for _, dir := range old {
+		if err := os.RemoveAll(dir); err != nil {
+			return err
+		}
+	}
 	dir, err := os.MkdirTemp(s.M.Path("/tmp"), "pane-cluster-copy-")
 	if err != nil {
 		return err
@@ -131,26 +142,41 @@ func (s *Setup) copyDatabase(ctx context.Context) error {
 	return s.M.Write(backup+"/hub.db", out, 0o600)
 }
 
+// hubPID is the process systemd runs as the hub, "0" for none.
+func (s *Setup) hubPID(ctx context.Context) (string, error) {
+	out, err := s.M.Do(ctx, "systemctl", "show", "--property=MainPID", "--value", "pane-cluster-hub")
+	pid := strings.TrimSpace(string(out))
+	if err == nil && pid == "" {
+		err = errors.New("systemctl names no MainPID for the hub")
+	}
+	return pid, err
+}
+
+// runsSelf reports whether the process runs this program.
+func (s *Setup) runsSelf(pid string) (bool, error) {
+	running, err := s.M.Read("/proc/" + pid + "/exe")
+	if err != nil {
+		return false, err
+	}
+	self, err := os.ReadFile(s.Self)
+	return string(running) == string(self), err
+}
+
 // runningHub says which hub systemd runs now.
 func (s *Setup) runningHub(ctx context.Context) string {
 	const unknown = "Check the hub with: sudo pane-cluster-hub doctor"
-	out, err := s.M.Do(ctx, "systemctl", "show", "--property=MainPID", "--value", "pane-cluster-hub")
-	pid := strings.TrimSpace(string(out))
-	if err != nil || pid == "" {
+	pid, err := s.hubPID(ctx)
+	if err != nil {
 		return unknown
 	}
 	if pid == "0" {
 		return "The hub is not running."
 	}
-	running, err := s.M.Read("/proc/" + pid + "/exe")
+	ours, err := s.runsSelf(pid)
 	if err != nil {
 		return unknown
 	}
-	self, err := os.ReadFile(s.Self)
-	if err != nil {
-		return unknown
-	}
-	if string(running) == string(self) {
+	if ours {
 		return "The new hub (" + s.Version + ") is running."
 	}
 	return "The old hub is still running."

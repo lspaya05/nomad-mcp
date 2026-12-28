@@ -83,7 +83,7 @@ rm nomad-agent-ca.pem global-client-nomad.pem global-client-nomad-key.pem
 
 The CA key never leaves `~/nomad-ca`.
 
-**If `pane-cluster-hub setup` made your hub, skip to this:** run the setup line again (or `sudo pane-cluster-hub setup`) within 30 days of expiry, and it renews the hub's certificates and restarts Nomad and the hub. A worker gets a new certificate from `sudo pane-cluster-hub invite --worker` and the line that prints. Every `doctor` warns from 30 days before, and so does the reply to `run`. The rest of this section is for a hub set up by hand.
+**If `pane-cluster-hub setup` made your hub, skip to this:** run the setup line again (or `sudo pane-cluster-hub setup`) from 30 days before expiry, or any time after it, and it renews the hub's certificates and restarts Nomad and the hub. A line from a newer release renews them as part of the upgrade. A worker gets a new certificate, also after its old one has expired, from `sudo pane-cluster-hub invite --worker` and the line that prints. Every `doctor` warns from 30 days before, and so does the reply to `run`. The rest of this section is for a hub set up by hand.
 
 **These certificates stop working after 365 days** (the CA after 5 years), and then nothing connects. `openssl x509 -enddate -noout -in ~/nomad-ca/global-server-nomad.pem` shows when. To reissue, on the Pi keep the CA, remove the rest and make them again:
 
@@ -387,7 +387,7 @@ Then set `spawn` in `/var/lib/pane-cluster-hub/policy.json` as in step 5 above; 
 
 **Running the setup line again, or upgrading, leaves spawn on:** the policy, the token, the drop-in and the workers' mark are not setup's. But the drop-in's `ExecStart` replaces setup's, so after an upgrade compare the two in `systemctl cat pane-cluster-hub` and carry over anything that changed. The reservation jobs keep their old image until you register them again. If you edit the unit file or a worker's `nomad.hcl` instead, spawn also stays on, but an upgrade of the hub, or a certificate renewal of that worker, stops and names the file.
 
-`pane-cluster-hub uninstall` does not remove the drop-in, and without `--delete-data` it keeps the policy and the node token. Remove the drop-in yourself (`rm -r /etc/systemd/system/pane-cluster-hub.service.d`), or a later setup starts with spawn on again.
+`pane-cluster-hub uninstall` does not remove the drop-in, and without `--delete-data` it keeps the policy and the node token, so a later setup starts with spawn on again. With `--delete-data` the token is deleted, and a later hub does not start while the drop-in names it. In both cases remove the drop-in yourself: `rm -r /etc/systemd/system/pane-cluster-hub.service.d`.
 
 ### A worker that cannot be reached
 
@@ -532,7 +532,24 @@ gh release edit v0.1.0 --draft=false
 
 ## Upgrading the hub
 
-**If `pane-cluster-hub setup` made your hub, paste the [setup line](../README.md#setup) again once a newer release is out.** It asks, copies the database to `/var/lib/pane-cluster-root/before-VERSION` while the hub runs, replaces the program, the units and the test jobs, and restarts the hub last. Certificates, tokens, clients, run history and the Nomad server's config stay as they are; it says so when the new release would have written another config. If it fails or is cut off, a hub keeps running, a failure says whether it is the old or the new one, and pasting the same line again finishes. A line from a release older than one already begun is refused. To go back after an upgrade, the copy is `hub.db` in that folder. The commands below are for a hub set up by hand.
+**If `pane-cluster-hub setup` made your hub, paste the [setup line](../README.md#setup) again once a newer release is out.** It asks, copies the database to `/var/lib/pane-cluster-root/before-VERSION` while the hub runs, replaces the program, the units and the test jobs, and restarts the hub last. Certificates, tokens, clients, run history and the Nomad server's config stay as they are; it says so when the new release would have written another config. If it fails or is cut off, a hub keeps running, a failure says whether it is the old or the new one, and pasting the same line again finishes. If the new hub does not stay running, it says so and does not put the old one back, because the new one may have changed the database. A line from a release older than one already begun is refused; to go back, follow [Going back](#going-back). The commands below the next section are for a hub set up by hand.
+
+### Going back
+
+For a hub that setup made. **This puts the database back as it was before the upgrade: runs, clients and invites recorded since are lost.** It does not work if the newer release also moved Nomad to another version. Set the two versions, then paste the rest as one command: it stops at the first step that fails.
+
+```sh
+NEW=v0.2.0   # the release the hub moved to
+OLD=v0.1.0   # the release to go back to
+sudo test -f /var/lib/pane-cluster-root/before-$NEW/hub.db &&
+sudo systemctl stop pane-cluster-hub &&
+sudo rm -f /var/lib/pane-cluster-hub/hub.db-wal /var/lib/pane-cluster-hub/hub.db-shm &&
+sudo install -m 600 -o pane-cluster -g pane-cluster /var/lib/pane-cluster-root/before-$NEW/hub.db /var/lib/pane-cluster-hub/hub.db &&
+sudo sed -i "s/\"version\": \"$NEW\"/\"version\": \"$OLD\"/" /var/lib/pane-cluster-root/setup.json &&
+curl -fsSL https://github.com/lspaya05/nomad-mcp/releases/download/$OLD/install.sh | sh -s -- hub
+```
+
+The last line is the older release's setup line, which puts its program, units and jobs back and starts the hub. If it fails, paste that line again.
 
 **Upgrade the hub first.** It accepts its own protocol version and the one before (a bridge that sends none counts as version 1), so older bridges keep working while you update the hosts. A client outside that range gets `PROTOCOL_UNSUPPORTED`. Before a hub upgrade that drops a protocol, `hosts` must show no host that still needs it.
 

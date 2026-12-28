@@ -189,6 +189,7 @@ func (s *Setup) Run(ctx context.Context, yes bool) error {
 	if err := s.adopt(&rec); err != nil {
 		return err
 	}
+	begun := rec.Upgrading
 	mv, err := s.startMove(&rec)
 	if err != nil {
 		return err
@@ -205,6 +206,11 @@ func (s *Setup) Run(ctx context.Context, yes bool) error {
 		return s.upkeep(ctx, &rec, yes)
 	}
 	if rel, err = s.check(ctx, &rec); err != nil {
+		// An upgrade cut off earlier has replaced things already.
+		if begun {
+			return fmt.Errorf("the upgrade is not finished: %w\n%s Fix this and run the same line again; it continues from here",
+				err, s.runningHub(context.WithoutCancel(ctx)))
+		}
 		return fmt.Errorf("nothing was changed: %w", err)
 	}
 	upgrade := mv != nil && mv.hub
@@ -219,6 +225,9 @@ func (s *Setup) Run(ctx context.Context, yes bool) error {
 	}
 	if mv != nil {
 		s.keptConfig(rec.IP)
+		if len(s.dueLeaves()) > 0 || rec.Renewing {
+			fmt.Fprintln(s.M.Out, "The hub's certificates have expired or are about to, so new ones are made and Nomad restarts.")
+		}
 	}
 	fmt.Fprintln(s.M.Out, "Other `tailscale serve` ports, Pane and Docker are not touched.")
 	question := "Continue?"
@@ -241,7 +250,8 @@ func (s *Setup) Run(ctx context.Context, yes bool) error {
 	// stopped adds, on an upgrade, which hub is left running.
 	stopped := func(what string, err error) error {
 		state := ""
-		if upgrade {
+		// A hub that keeps exiting can have a process when it is looked at.
+		if upgrade && !errors.Is(err, errHubExits) {
 			state = s.runningHub(context.WithoutCancel(ctx)) + " "
 		}
 		return fmt.Errorf("%s: %w\n%sFix this and run the same line again; it continues from here", what, err, state)
@@ -263,16 +273,16 @@ func (s *Setup) Run(ctx context.Context, yes bool) error {
 		}
 		fmt.Fprintln(s.M.Out, "done:", st.about)
 	}
-	rec.Upgrading = false
+	renewed := rec.Renewing
+	rec.Upgrading, rec.Renewing = false, false
 	if err := s.save(rec); err != nil {
 		return err
 	}
+	if renewed {
+		fmt.Fprintln(s.M.Out, renewedNote)
+	}
 	if finished {
 		fmt.Fprintln(s.M.Out, "The hub was upgraded to "+s.Version+".")
-		// A renewal that was interrupted before the upgrade is finished now.
-		if rec.Renewing {
-			return s.upkeep(ctx, &rec, true)
-		}
 		return nil
 	}
 	line, err := s.invite(ctx, &rec, true)
@@ -333,6 +343,10 @@ func (s *Setup) runStep(ctx context.Context, rec *record, st step) error {
 // It changes nothing.
 func (s *Setup) check(ctx context.Context, rec *record) (Release, error) {
 	m := s.M
+	// Nothing can be renewed with it, and Nomad would refuse every command.
+	if end, err := s.certExpiry(caCert); err == nil && !end.After(s.Now()) {
+		return nil, fmt.Errorf("the certificate authority stopped working on %s; uninstall with --delete-data and set up again", end.Format(time.DateOnly))
+	}
 	if m.Arch != "amd64" && m.Arch != "arm64" {
 		return nil, fmt.Errorf("there is no hub for %s", m.Arch)
 	}
@@ -519,6 +533,30 @@ func (s *Setup) certificates(ctx context.Context, rec *record) error {
 	m := s.M
 	if err := os.MkdirAll(m.Path(caDir), 0o700); err != nil {
 		return err
+	}
+	old := s.dueLeaves()
+	if len(old) > 0 {
+		// With a CA that is about to stop too, the old ones are as good.
+		end, err := s.certExpiry(caCert)
+		if err != nil {
+			return err
+		}
+		if s.due(end) {
+			old = nil
+		}
+	}
+	if len(old) > 0 || rec.Renewing {
+		// Recorded before they go, so that a rerun still restarts Nomad with the
+		// new ones before anything talks to it.
+		rec.Renewing, rec.NomadRestart = true, true
+		if err := s.save(*rec); err != nil {
+			return err
+		}
+		for _, name := range old {
+			if err := m.Remove(caDir+"/"+name+".pem", caDir+"/"+name+"-key.pem"); err != nil {
+				return err
+			}
+		}
 	}
 	// Each command writes a certificate and its key, and refuses to replace them.
 	for _, c := range []struct {
@@ -751,13 +789,51 @@ func (s *Setup) service(ctx context.Context, rec *record) error {
 		return err
 	}
 	// restart, not `enable --now`: that leaves a running hub on its old program.
-	for _, args := range [][]string{{"daemon-reload"}, {"enable", "pane-cluster-hub"}, {"restart", "pane-cluster-hub"}} {
+	for _, args := range [][]string{{"daemon-reload"}, {"enable", "pane-cluster-hub"}} {
 		if _, err := m.Do(ctx, "systemctl", args...); err != nil {
 			return err
 		}
 	}
-	return nil
+	return s.restartHub(ctx)
 }
+
+// hubSettle is longer than the unit's RestartSec, so that a hub that exits has
+// no process, or another one, when it is looked at again.
+const hubSettle = 8 * time.Second
+
+var errHubExits = errors.New("the hub does not stay running after its restart")
+
+// restartHub restarts the hub and waits to see that it stays up: systemctl
+// returns before the program has shown that it can run.
+func (s *Setup) restartHub(ctx context.Context) error {
+	if _, err := s.M.Do(ctx, "systemctl", "restart", "pane-cluster-hub"); err != nil {
+		return err
+	}
+	first, err := s.hubPID(ctx)
+	if err != nil {
+		return err
+	}
+	if err := s.M.Wait(ctx, hubSettle); err != nil {
+		return err
+	}
+	pid, err := s.hubPID(ctx)
+	if err != nil {
+		return err
+	}
+	if pid != "0" && pid == first {
+		ours, err := s.runsSelf(pid)
+		if err != nil || ours {
+			return err
+		}
+	}
+	back := ""
+	if copied := backupDir(s.Version) + "/hub.db"; s.M.Exists(copied) {
+		back = "\nThe database may already be changed, so the old program is not put back. To go back, follow " + goingBack + " (the copy is " + copied + ")."
+	}
+	return fmt.Errorf("%w. Read `journalctl -u pane-cluster-hub`; a setting in %s/policy.json or in a drop-in (`systemctl cat pane-cluster-hub`) that this release refuses is a likely cause.%s", errHubExits, dataDir, back)
+}
+
+const goingBack = "https://github.com/lspaya05/nomad-mcp/blob/main/docs/manual-setup.md#going-back"
 
 func (s *Setup) linger(ctx context.Context, rec *record) error {
 	out, err := s.M.Do(ctx, "loginctl", "show-user", rec.Person, "--property=Linger")

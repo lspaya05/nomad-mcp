@@ -22,6 +22,16 @@ func CopyDatabase(ctx context.Context, dir string, w io.Writer) error {
 	if _, err := os.Stat(path); err != nil {
 		return err
 	}
+	// A copy that was killed left its folder behind.
+	old, err := filepath.Glob(filepath.Join(dir, "copy-*"))
+	if err != nil {
+		return err
+	}
+	for _, o := range old {
+		if err := os.RemoveAll(o); err != nil {
+			return err
+		}
+	}
 	tmp, err := os.MkdirTemp(dir, "copy-")
 	if err != nil {
 		return err

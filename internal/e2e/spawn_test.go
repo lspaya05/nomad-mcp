@@ -1107,6 +1107,20 @@ func TestSpawnOffByDefault(t *testing.T) {
 	}
 }
 
+// A spawn reply warns about the certificates, as a run reply does.
+func TestSpawnReplyWarnsAboutCertificates(t *testing.T) {
+	t.Parallel()
+	c := newCluster(t, spawnPolicy)
+	c.hub.ServerCertExpiry = c.clock.Now().Add(3*24*time.Hour + time.Hour)
+	resp, err := c.client(leadSession).SubmitSpawn(c.ctx, request("req"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if text := contract.RenderRun(resp); !strings.Contains(text, "certificates expire in 3 days") || len(text) > contract.MaxAckReply {
+		t.Errorf("reply %q", text)
+	}
+}
+
 // Turning spawn off stops runs that have no worker yet, and lets the others
 // finish.
 func TestSpawnTurnedOff(t *testing.T) {
@@ -1239,7 +1253,7 @@ func randomOrder(t *testing.T, r *rand.Rand) {
 			events := slices.Concat(faults, ending)
 			// Another bridge runs, or this one stalls for longer than the time a
 			// create is given. Just before the create itself that last one is
-			// the window that stays open; see the README.
+			// the window that stays open; see docs/manual-setup.md.
 			events = append(events, event{"other bridge", 4, func() { step(1 - i) }})
 			if !strings.Contains(call, "panes create") {
 				events = append(events, event{"long stall", 1, func() {

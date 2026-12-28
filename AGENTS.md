@@ -55,6 +55,12 @@ This repository is public. Never commit personal emails, machine names, tailnet 
 - In a client's config change only our own entry, byte for byte elsewhere. Refuse what cannot be edited that way.
 - Tests use a temporary home. Never run `install` against the real one.
 - A change to the wire format that an older side cannot read raises `contract.Protocol`; the hub accepts it and the one before.
+- An upgrade that is cut off leaves old and new side by side, so a release must hold to these:
+  - The new hub program runs with the previous release's unit, `policy.json` and jobs: a reboot or crash starts it with them.
+  - New jobs and the new runner work with the previous hub, which still dispatches them.
+  - Database migrations only add, and the previous hub can use the result: `invite` and `doctor` run the new program first.
+  - A change to the unit's `ExecStart` does not reach a hub with spawn's drop-in, which replaces that line.
+  - A release that moves Nomad to another version cannot be rolled back.
 
 ## Setup rules
 

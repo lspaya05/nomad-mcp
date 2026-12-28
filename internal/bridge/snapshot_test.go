@@ -127,6 +127,8 @@ func TestSnapshotContents(t *testing.T) {
 	blob := "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391"
 	gitRun(t, dir, "update-index", "--cacheinfo", "120000,"+blob+",linked")
 	gitRun(t, dir, "update-index", "--add", "--cacheinfo", "160000,1111111111111111111111111111111111111111,sub")
+	// Git on Windows refuses to add such a name unless told otherwise.
+	gitRun(t, dir, "config", "core.protectNTFS", "false")
 	gitRun(t, dir, "update-index", "--add", "--cacheinfo", "100644,"+blob+",aux.go")
 
 	write(t, dir, "a.go", "edited, not staged")

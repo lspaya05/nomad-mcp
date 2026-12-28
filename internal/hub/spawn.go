@@ -350,7 +350,7 @@ func (h *Hub) submitSpawn(r *http.Request, who contract.Identity) (any, error) {
 			return nil, err
 		}
 	}
-	return contract.RunResponse{RunID: row.ID, State: row.State, Existing: existing}, nil
+	return contract.RunResponse{RunID: row.ID, State: row.State, Existing: existing, CertDays: h.certDays(r.Context())}, nil
 }
 
 // insertSpawn is insert for a spawn run. A request that is already known is

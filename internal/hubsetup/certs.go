@@ -31,9 +31,10 @@ func (s *Setup) certExpiry(path string) (time.Time, error) {
 
 func (s *Setup) due(end time.Time) bool { return end.Sub(s.Now()) <= system.WarnBefore }
 
-// upkeep is what running the setup line on a finished hub does: nothing, unless
-// the certificates are about to stop working.
-func (s *Setup) upkeep(ctx context.Context, rec *record, yes bool) error {
+const renewedNote = "The hub has new certificates. A worker gets its own with a new line: sudo pane-cluster-hub invite --worker"
+
+// dueLeaves are the renewable certificates that have expired or are about to.
+func (s *Setup) dueLeaves() []string {
 	var old []string
 	for _, name := range leaves {
 		// A missing one is an interrupted renewal, which Renewing covers.
@@ -42,7 +43,13 @@ func (s *Setup) upkeep(ctx context.Context, rec *record, yes bool) error {
 			old = append(old, name)
 		}
 	}
-	if len(old) == 0 && !rec.Renewing {
+	return old
+}
+
+// upkeep is what running the setup line on a finished hub does: nothing, unless
+// the certificates are about to stop working.
+func (s *Setup) upkeep(ctx context.Context, rec *record, yes bool) error {
+	if len(s.dueLeaves()) == 0 && !rec.Renewing {
 		fmt.Fprintln(s.M.Out, "The hub is already set up; nothing was changed.\nFor a line to paste on another computer: sudo pane-cluster-hub invite")
 		return nil
 	}
@@ -61,11 +68,6 @@ func (s *Setup) upkeep(ctx context.Context, rec *record, yes bool) error {
 	if err := s.save(*rec); err != nil {
 		return err
 	}
-	for _, name := range old {
-		if err := s.M.Remove(caDir+"/"+name+".pem", caDir+"/"+name+"-key.pem"); err != nil {
-			return err
-		}
-	}
 	if err := s.certificates(ctx, rec); err != nil {
 		return err
 	}
@@ -75,16 +77,18 @@ func (s *Setup) upkeep(ctx context.Context, rec *record, yes bool) error {
 	if err := s.hubCerts(ctx, rec); err != nil {
 		return err
 	}
-	for _, unit := range []string{"nomad", "pane-cluster-hub"} {
-		if _, err := s.M.Do(ctx, "systemctl", "restart", unit); err != nil {
-			return fmt.Errorf("%w\nRun the same line again; it continues from here", err)
-		}
+	_, err := s.M.Do(ctx, "systemctl", "restart", "nomad")
+	if err == nil {
+		err = s.restartHub(ctx)
 	}
-	rec.Renewing = false
+	if err != nil {
+		return fmt.Errorf("%w\nRun the same line again; it continues from here", err)
+	}
+	rec.Renewing, rec.NomadRestart = false, false
 	if err := s.save(*rec); err != nil {
 		return err
 	}
-	fmt.Fprintln(s.M.Out, "The hub has new certificates. A worker gets its own with a new line: sudo pane-cluster-hub invite --worker")
+	fmt.Fprintln(s.M.Out, renewedNote)
 	return nil
 }
 

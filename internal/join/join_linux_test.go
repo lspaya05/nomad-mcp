@@ -53,6 +53,10 @@ func TestMachineThatCannotBeAWorker(t *testing.T) {
 			if len(e.ran("sudo")) != 0 {
 				t.Error("worker setup ran")
 			}
+			// Nobody holds the code's certificate, so the hub must not warn about it.
+			if certs, err := e.store.Certificates(t.Context(), time.Now()); err != nil || len(certs) != 0 {
+				t.Errorf("certificates left on the hub: %+v %v", certs, err)
+			}
 		})
 	}
 }
@@ -305,5 +309,42 @@ func TestOnlyAnInstalledWorkerIsReported(t *testing.T) {
 	}
 	if !installed() {
 		t.Fatalf("the hub was not told: %s", e.out.String())
+	}
+}
+
+// A worker whose certificate has expired is renewed by pasting a new worker line.
+func TestExpiredWorkerJoinsAgain(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t)
+	e.answer = true
+	join := func() {
+		t.Helper()
+		code, _ := e.invite(true)
+		if err := e.join(code); err != nil {
+			t.Fatal(err, e.out.String())
+		}
+		sudo := e.ran("sudo")
+		if err := e.client.WorkerSetup(t.Context(), sudo[len(sudo)-1].Stdin); err != nil {
+			t.Fatal(err)
+		}
+	}
+	join()
+	// Two years on, the certificate that is installed has long expired.
+	e.client.Now = func() time.Time { return time.Now().AddDate(2, 0, 0) }
+	if err := e.client.checkCert(); err == nil || !strings.Contains(err.Error(), "invite --worker") {
+		t.Fatalf("got %v", err)
+	}
+	old, err := e.client.M.Read(nomadTLS + "/global-client-nomad.pem")
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.client.Now = nil
+	e.cmds = nil
+	join()
+	if now, err := e.client.M.Read(nomadTLS + "/global-client-nomad.pem"); err != nil || string(now) == string(old) {
+		t.Errorf("the certificate was not replaced: %v", err)
+	}
+	if !slices.ContainsFunc(e.ran("systemctl"), func(c system.Cmd) bool { return c.Line() == "systemctl restart nomad" }) {
+		t.Error("Nomad kept the old certificate")
 	}
 }

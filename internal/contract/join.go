@@ -13,7 +13,8 @@ type JoinRequest struct {
 }
 
 // RouteWorkerInstalled says that the calling worker runs with its certificate,
-// which replaces the ones its host had.
+// which replaces the ones its host had, or, with no host, that it does not use
+// its certificate at all.
 const RouteWorkerInstalled = "POST /v1/join/installed" // WorkerInstalledRequest -> no content
 
 // WorkerInstalledPath is the request path of RouteWorkerInstalled.
@@ -21,7 +22,7 @@ func WorkerInstalledPath() string { return "/v1/join/installed" }
 
 // WorkerInstalledRequest names the worker's machine.
 type WorkerInstalledRequest struct {
-	Host string `json:"host"` // its tailnet name
+	Host string `json:"host"` // its tailnet name; empty if it runs no worker
 }
 
 // JoinResponse carries what the inviter sealed for the joining machine.

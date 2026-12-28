@@ -84,8 +84,13 @@ func (s *Store) redeem(ctx context.Context, id string, now time.Time) ([]byte, e
 }
 
 // workerInstalled names the host of a client's certificate and drops the older
-// ones of that host. A client without a certificate changes nothing.
+// ones of that host. With no host it drops the client's own: that machine runs
+// no worker. A client without a certificate changes nothing.
 func (s *Store) workerInstalled(ctx context.Context, client, host string) error {
+	if host == "" {
+		_, err := s.db.ExecContext(ctx, "DELETE FROM certificates WHERE client_id = ?", client)
+		return err
+	}
 	return s.tx(ctx, func(tx *sql.Tx) error {
 		res, err := tx.ExecContext(ctx, "UPDATE certificates SET host = ? WHERE client_id = ?", host, client)
 		if err != nil {
@@ -106,8 +111,8 @@ func (h *Hub) workerInstalled(w http.ResponseWriter, r *http.Request, clientID s
 	if err := readJSON(r.Body, &req); err != nil {
 		return nil, err
 	}
-	if req.Host == "" || len(req.Host) > maxHostBytes {
-		return nil, contract.NewError(contract.CodeInvalidArgument, "the host name is missing or too long")
+	if len(req.Host) > maxHostBytes {
+		return nil, contract.NewError(contract.CodeInvalidArgument, "the host name is too long")
 	}
 	return nil, h.store.workerInstalled(r.Context(), clientID, req.Host)
 }

@@ -158,15 +158,22 @@ func (c *Client) Join(ctx context.Context, text string) error {
 	if err := c.apply(ctx, bundle, rel, worker && bundle.Worker(), plan); err != nil {
 		return fmt.Errorf("%w\nFix this and run the same line again. If that says the code is not valid, run `sudo pane-cluster-hub invite` on the Pi for a new one", err)
 	}
-	if worker && bundle.Worker() {
-		if err := c.confirmWorker(ctx, bundle, tailnet.Name); err != nil {
-			fmt.Fprintln(c.M.Out, "note: the hub was not told that the worker is installed, so it may still warn about an older certificate:", err)
+	if bundle.Worker() {
+		// Joined as a client only, nobody holds the certificate that came with the
+		// code, so the hub drops it instead of warning about it.
+		host := ""
+		if worker {
+			host = tailnet.Name
+		}
+		if err := c.confirmWorker(ctx, bundle, host); err != nil {
+			fmt.Fprintln(c.M.Out, "note: the hub was not told whether the worker is installed, so it may warn about a certificate that is not in use:", err)
 		}
 	}
 	return os.Remove(c.pendingFile())
 }
 
-// confirmWorker tells the hub that this machine runs with its new certificate.
+// confirmWorker tells the hub that this machine runs with its new certificate,
+// or, with no host, that it runs no worker with it.
 func (c *Client) confirmWorker(ctx context.Context, b invite.Bundle, host string) error {
 	ctx, cancel := context.WithTimeout(ctx, time.Minute)
 	defer cancel()

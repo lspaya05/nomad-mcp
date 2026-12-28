@@ -55,11 +55,18 @@ This repository is public. Never commit personal emails, machine names, tailnet 
 - In a client's config change only our own entry, byte for byte elsewhere. Refuse what cannot be edited that way.
 - Tests use a temporary home. Never run `install` against the real one.
 - A change to the wire format that an older side cannot read raises `contract.Protocol`; the hub accepts it and the one before.
+- An upgrade that is cut off leaves old and new side by side, so a release must hold to these:
+  - The new hub program runs with the previous release's unit, `policy.json` and jobs: a reboot or crash starts it with them.
+  - New jobs and the new runner work with the previous hub, which still dispatches them.
+  - Database migrations only add, and the previous hub can use the result: `invite` and `doctor` run the new program first.
+  - A change to the unit's `ExecStart` does not reach a hub with spawn's drop-in, which replaces that line.
+  - A release that moves Nomad to another version cannot be rolled back.
 
 ## Setup rules
 
 - `install.sh` and `install.ps1` only detect the platform, download, compare the SHA-256 and run. Everything else is Go.
 - Setup records each thing before it creates it, never touches what it did not create, and continues on a rerun.
+- An upgrade never stops the hub: it records the target release, copies the database, replaces files and restarts the hub last.
 - The CA key and the Nomad management token are readable by root only. The hub service never gets the CA key.
 - **The join code is the one secret allowed on a command line**: it works once, is spent when `join` succeeds in reaching the hub and expires after 15 minutes. Nothing else secret goes into arguments.
 - Tests give setup a temporary root and fake programs. Never run `setup` or `join` for real while developing.

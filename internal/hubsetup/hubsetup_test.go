@@ -1033,16 +1033,18 @@ func TestUpgradeByTheSetupLine(t *testing.T) {
 	if p.hubProgram() != newHub || p.running() != newHub || !strings.Contains(p.out.String(), "upgraded to v1.1.0") {
 		t.Errorf("program %q, running %q:\n%s", p.hubProgram(), p.running(), p.out.String())
 	}
-	if !p.copied("v1.1.0", "c-kept") || m.Exists(stale) {
-		t.Errorf("the copy: %v, with the old log: %v", p.copied("v1.1.0", "c-kept"), m.Exists(stale))
+	// Looked at before the copy is opened: SQLite would discard a log of junk.
+	if m.Exists(stale) {
+		t.Error("a log of another try was left beside the copy")
+	}
+	if !p.copied("v1.1.0", "c-kept") {
+		t.Error("no copy of the database")
 	}
 	if p.releases != fetched+1 {
 		t.Errorf("the release was fetched %d times", p.releases-fetched)
 	}
-	for _, want := range []string{nomadDir + "/nomad.hcl is kept as it is", "Upgrade"} {
-		if want != "Upgrade" && !strings.Contains(p.out.String(), want) {
-			t.Errorf("missing %q:\n%s", want, p.out.String())
-		}
+	if !strings.Contains(p.out.String(), nomadDir+"/nomad.hcl is kept as it is") {
+		t.Errorf("nothing about nomad.hcl:\n%s", p.out.String())
 	}
 	if strings.Contains(p.out.String(), "differs") {
 		t.Errorf("the same config was called different:\n%s", p.out.String())

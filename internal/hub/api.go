@@ -36,15 +36,17 @@ func NewServer(addr string, handler http.Handler) *http.Server {
 func (h *Hub) Handler() http.Handler {
 	mux := http.NewServeMux()
 	for route, f := range map[string]func(http.ResponseWriter, *http.Request) (any, error){
-		contract.RouteSubmit:         h.scoped(h.submit),
-		contract.RouteStatus:         h.scoped(h.status),
-		contract.RouteResult:         h.scoped(h.result),
-		contract.RouteCancel:         h.scoped(h.cancel),
-		contract.RouteUploadSnapshot: h.client(h.uploadSnapshot),
-		contract.RoutePin:            h.client(h.clientPin),
-		contract.RouteRunnerSnapshot: h.runnerSnapshot,
-		contract.RouteRunnerArtifact: h.runnerArtifact,
-		contract.RouteRunnerResult:   h.runnerResult,
+		contract.RouteSubmit:          h.scoped(h.submit),
+		contract.RouteStatus:          h.scoped(h.status),
+		contract.RouteResult:          h.scoped(h.result),
+		contract.RouteCancel:          h.scoped(h.cancel),
+		contract.RouteUploadSnapshot:  h.client(h.uploadSnapshot),
+		contract.RoutePin:             h.client(h.clientPin),
+		contract.RouteRunnerSnapshot:  h.runnerSnapshot,
+		contract.RouteRunnerArtifact:  h.runnerArtifact,
+		contract.RouteRunnerResult:    h.runnerResult,
+		contract.RouteJoin:            h.join,
+		contract.RouteWorkerInstalled: h.client(h.workerInstalled),
 	} {
 		mux.HandleFunc(route, func(w http.ResponseWriter, r *http.Request) {
 			body, err := f(w, r)
@@ -163,7 +165,7 @@ func (h *Hub) submit(r *http.Request, who contract.Identity) (any, error) {
 			return nil, err
 		}
 	}
-	return contract.RunResponse{RunID: row.ID, State: row.State, Existing: existing}, nil
+	return contract.RunResponse{RunID: row.ID, State: row.State, Existing: existing, CertDays: h.certDays(ctx)}, nil
 }
 
 // insert records a pending run, or returns the run that already has this request

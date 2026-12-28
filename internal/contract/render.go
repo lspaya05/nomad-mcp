@@ -123,6 +123,13 @@ func RenderRun(r RunResponse) string {
 	if r.Excluded > 0 {
 		s += fmt.Sprintf("\nsnapshot left out %d files", r.Excluded)
 	}
+	if d := r.CertDays; d != nil {
+		if *d > 0 {
+			s += fmt.Sprintf("\ncluster certificates expire in %d days: see pane-cluster-hub doctor", *d)
+		} else {
+			s += "\na cluster certificate has expired: see pane-cluster-hub doctor"
+		}
+	}
 	return clipReply(s, MaxAckReply)
 }
 

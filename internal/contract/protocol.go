@@ -58,6 +58,8 @@ type PinResponse struct {
 	// Protocol and MinProtocol are what the hub speaks.
 	Protocol    int `json:"protocol"`
 	MinProtocol int `json:"min_protocol"`
+	// CertDays is as in RunResponse.
+	CertDays *int `json:"cert_days,omitempty"`
 }
 
 var releaseVersion = regexp.MustCompile(`^v(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})$`)

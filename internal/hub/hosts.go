@@ -133,7 +133,7 @@ func (h *Hub) clientPin(_ http.ResponseWriter, r *http.Request, clientID string)
 		return nil, err
 	}
 	return contract.PinResponse{Version: version, ManifestDigest: digest,
-		Protocol: contract.Protocol, MinProtocol: contract.MinProtocol}, nil
+		Protocol: contract.Protocol, MinProtocol: contract.MinProtocol, CertDays: h.certDays(ctx)}, nil
 }
 
 // HostReport writes one line per active client and returns how many are stale.

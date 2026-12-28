@@ -23,6 +23,7 @@ import (
 	"github.com/lspaya05/nomad-mcp/internal/clock"
 	"github.com/lspaya05/nomad-mcp/internal/contract"
 	"github.com/lspaya05/nomad-mcp/internal/install"
+	"github.com/lspaya05/nomad-mcp/internal/join"
 	"github.com/lspaya05/nomad-mcp/internal/secretfile"
 	"github.com/lspaya05/nomad-mcp/internal/version"
 )
@@ -34,6 +35,8 @@ const usage = `usage:
   pane-cluster update
   pane-cluster rollback
   pane-cluster uninstall
+  pane-cluster join CODE
+  pane-cluster doctor
   pane-cluster version
 `
 
@@ -64,7 +67,15 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		case "rollback":
 			cmd = manage("rollback", (*install.Env).Rollback)
 		case "uninstall":
-			cmd = manage("uninstall", (*install.Env).Uninstall)
+			cmd = noArgs((*join.Client).Uninstall)
+		case "join":
+			cmd = joinCmd
+		case "doctor":
+			cmd = noArgs((*join.Client).Doctor)
+		case "worker-setup":
+			cmd = workerSetup
+		case "worker-remove":
+			cmd = noArgs((*join.Client).WorkerRemove)
 		case "version":
 			if len(args) == 1 {
 				fmt.Fprintf(stdout, "pane-cluster %s %s/%s\n", version.Version, runtime.GOOS, runtime.GOARCH)

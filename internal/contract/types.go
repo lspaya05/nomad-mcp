@@ -53,6 +53,9 @@ type RunResponse struct {
 	// Excluded counts files left out of the snapshot. The bridge fills it in;
 	// the hub leaves it zero.
 	Excluded int `json:"excluded,omitempty"`
+	// CertDays is set in the last CertWarnDays before a certificate of the
+	// cluster stops working: the days left, 0 or less once it has.
+	CertDays *int `json:"cert_days,omitempty"`
 }
 
 // StatusRequest asks for a run's state. With WaitMS the hub answers as soon as

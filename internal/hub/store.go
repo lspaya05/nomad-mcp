@@ -60,6 +60,8 @@ var migrations = []string{
 	);
 	CREATE INDEX runs_by_client_state ON runs (client_id, state);`,
 	hostsMigration,
+	joinMigration,
+	certsMigration,
 }
 
 // errStale means the run left the expected state before the write.

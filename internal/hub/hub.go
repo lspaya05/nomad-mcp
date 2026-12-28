@@ -20,6 +20,12 @@ type Hub struct {
 
 	// wake asks the Run loop for a pass before its next tick.
 	wake chan struct{}
+	// ServerCertExpiry is when the hub's own certificates stop working, if known.
+	// Set it before the hub serves.
+	ServerCertExpiry time.Time
+
+	// joins limits failed attempts to redeem an invite.
+	joins limiter
 	// files serializes snapshot writes with cleanup.
 	files sync.Mutex
 

@@ -59,9 +59,11 @@ type launchRecord struct {
 }
 
 type createItem struct {
-	OK        bool   `json:"ok"`
-	PaneID    string `json:"paneId"`
-	PanelID   string `json:"panelId"`
+	OK      bool   `json:"ok"`
+	PaneID  string `json:"paneId"`
+	PanelID string `json:"panelId"`
+	// AgentTab is "pending" while setup runs and there is no tab yet.
+	AgentTab  string `json:"agentTab"`
 	Readiness *struct {
 		OK bool `json:"ok"`
 	} `json:"readiness"`
@@ -129,8 +131,10 @@ func (p *prover) prove(ctx context.Context) error {
 	if err := p.preflight(ctx); err != nil {
 		return err
 	}
-	// The name is the same on every rerun, so an earlier Pane can be found.
-	key := sha256.Sum256([]byte(strings.Join([]string{p.SessionID, p.Machine, p.Repo, p.Branch, p.Revision}, "\x00")))
+	// The name is the same on every rerun, so an earlier Pane can be found. Machine
+	// and repo stay out of it: each has several spellings, and another spelling
+	// must not launch a second Pane.
+	key := sha256.Sum256([]byte(strings.Join([]string{p.SessionID, p.Agent, p.Branch, p.Revision}, "\x00")))
 	name := "proof-" + p.Agent + "-" + hex.EncodeToString(key[:6])
 
 	item, err := p.paneFor(ctx, name)
@@ -173,10 +177,14 @@ func (p *prover) exec(ctx context.Context, step, line string) (string, int, erro
 	var out struct {
 		ExitCode *int   `json:"exitCode"`
 		Stdout   string `json:"stdout"`
-		Stderr   string `json:"stderr"`
+		Shell    string `json:"shell"`
 	}
 	if err := p.call(ctx, step, &out, "workspace", p.Machine, "exec", "--json", "--", line); err != nil {
 		return "", 0, err
+	}
+	// cmd.exe takes single quotes literally and ^ as an escape.
+	if strings.EqualFold(strings.TrimSuffix(out.Shell, ".exe"), "cmd") {
+		return "", 0, fmt.Errorf("Pane on %s uses cmd.exe, which is not supported; set its shell to PowerShell or Git Bash", p.Machine)
 	}
 	if out.ExitCode == nil {
 		return "", 0, fmt.Errorf("%s: the command on %s did not finish", step, p.Machine)
@@ -223,6 +231,12 @@ func (p *prover) base(ctx context.Context) (string, error) {
 	return "", fmt.Errorf("%s has no saved repository %q", p.Machine, p.Repo)
 }
 
+var errSetupRunning = errors.New("setup is still running, so the agent has no tab yet; run again once it does")
+
+func (i createItem) pending() bool {
+	return i.OK && i.PaneID != "" && i.PanelID == "" && i.AgentTab == "pending"
+}
+
 // paneFor returns the proof's Pane, creating it only if no launch was recorded.
 func (p *prover) paneFor(ctx context.Context, name string) (createItem, error) {
 	record := launchRecord{p.Machine, p.Repo, p.Agent, p.Revision, p.Branch, p.SessionID, name, nil}
@@ -255,6 +269,9 @@ func (p *prover) paneFor(ctx context.Context, name string) (createItem, error) {
 	record.Item = &item
 	if err := saveRecord(file, record, os.O_TRUNC); err != nil {
 		return item, fmt.Errorf("record the launch: %w", err)
+	}
+	if item.pending() {
+		return item, errSetupRunning
 	}
 	if !item.OK || item.PaneID == "" || item.PanelID == "" {
 		reason := "no pane or tab id"
@@ -289,6 +306,14 @@ func (p *prover) find(ctx context.Context, name, file string, data []byte) (crea
 	if err := json.Unmarshal(data, &record); err != nil {
 		return createItem{}, fmt.Errorf("launch record %s: %w", file, err)
 	}
+	if record.Machine != p.Machine || record.Repo != p.Repo {
+		launched := ""
+		if record.Item != nil && record.Item.PaneID != "" {
+			launched = " (pane " + record.Item.PaneID + ")"
+		}
+		return createItem{}, fmt.Errorf("this proof was already launched with --machine %s --repo %s%s; use those, or archive that pane and delete %s",
+			record.Machine, record.Repo, launched, file)
+	}
 	panes, err := p.panes(ctx, "find")
 	if err != nil {
 		return createItem{}, err
@@ -304,11 +329,21 @@ func (p *prover) find(ctx context.Context, name, file string, data []byte) (crea
 	}
 	p.paneID = ids[0]
 	item := record.Item
-	if item == nil || item.PaneID != p.paneID || item.PanelID == "" {
+	if item == nil || item.PaneID != p.paneID {
 		return createItem{}, fmt.Errorf("the create answer for %q was lost, so its association cannot be checked; archive the pane, delete %s and run again", name, file)
 	}
 	if !item.OK {
 		return createItem{}, fmt.Errorf("creating %q did not succeed; archive the pane, delete %s and run again", name, file)
+	}
+	if item.pending() {
+		panel, err := p.agentPanel(ctx)
+		if err != nil {
+			return createItem{}, err
+		}
+		item.PanelID = panel
+	}
+	if item.PanelID == "" {
+		return createItem{}, fmt.Errorf("the create answer for %q has no tab; archive the pane, delete %s and run again", name, file)
 	}
 	p.panelID = item.PanelID
 	p.logf("found the pane of an earlier launch: %s", p.paneID)
@@ -323,6 +358,30 @@ func (p *prover) find(ctx context.Context, name, file string, data []byte) (crea
 		OK bool `json:"ok"`
 	}{ready.OK && ready.Matched}
 	return *item, nil
+}
+
+// agentPanel finds the tab that Pane opened after setup.
+func (p *prover) agentPanel(ctx context.Context) (string, error) {
+	var out struct {
+		Panels []struct {
+			PanelID   string `json:"panelId"`
+			AgentType string `json:"agentType"`
+		} `json:"panels"`
+		AgentTab       string `json:"agentTab"`
+		AgentTabReason string `json:"agentTabReason"`
+	}
+	if err := p.call(ctx, "panels", &out, p.remote("panels", "list", "--pane", p.paneID, "--json")...); err != nil {
+		return "", err
+	}
+	if out.AgentTab == "failed" {
+		return "", fmt.Errorf("Pane never started the agent: %s", out.AgentTabReason)
+	}
+	for _, panel := range out.Panels {
+		if panel.AgentType == p.Agent && panel.PanelID != "" {
+			return panel.PanelID, nil
+		}
+	}
+	return "", errSetupRunning
 }
 
 type listedPane struct {
@@ -361,6 +420,20 @@ func (p *prover) overview(ctx context.Context) ([]overviewPane, error) {
 	return mine, nil
 }
 
+var spaces = regexp.MustCompile(`[\s_]+`)
+
+// typedName is how Pane compares machine names, so that the label "Linux Laptop"
+// is the machine typed as linux-laptop.
+func typedName(name string) string {
+	name = strings.ToLower(strings.TrimSpace(name))
+	if short, ok := strings.CutSuffix(name, ".local"); ok {
+		name = short
+	} else {
+		name = strings.TrimSuffix(name, ".")
+	}
+	return spaces.ReplaceAllString(name, "-")
+}
+
 // verify returns the worktree path once readiness, ownership and HEAD all hold.
 func (p *prover) verify(ctx context.Context, item createItem) (string, error) {
 	if item.Readiness == nil || !item.Readiness.OK {
@@ -373,7 +446,7 @@ func (p *prover) verify(ctx context.Context, item createItem) (string, error) {
 		return "", fmt.Errorf("association failed: %s %s", a.Code, a.Error)
 	case a.SessionID != p.SessionID:
 		return "", fmt.Errorf("associated with Session %q, not this one", a.SessionID)
-	case !strings.EqualFold(a.Machine, p.Machine):
+	case typedName(a.Machine) != typedName(p.Machine):
 		return "", fmt.Errorf("associated from machine %q, not %q", a.Machine, p.Machine)
 	}
 
@@ -385,7 +458,7 @@ func (p *prover) verify(ctx context.Context, item createItem) (string, error) {
 		return "", fmt.Errorf("the pane appears %d times in this Session's overview, not once", len(mine))
 	}
 	m := mine[0].Machine
-	if mine[0].Missing || m == nil || !strings.EqualFold(m.Label, p.Machine) || m.State != "online" {
+	if mine[0].Missing || m == nil || typedName(m.Label) != typedName(p.Machine) || m.State != "online" {
 		return "", fmt.Errorf("the overview does not show the pane online on %q", p.Machine)
 	}
 
@@ -442,7 +515,7 @@ func (p *prover) talk(ctx context.Context) error {
 	if !seen.OK || !seen.Matched {
 		return errors.New("reply: the agent did not answer in time")
 	}
-	p.logf("reply seen")
+	p.logf("reply read from the agent's screen; `runpane reply` is not tested, as Pane gives no message ID across machines")
 
 	for range reportPolls {
 		mine, err := p.overview(ctx)

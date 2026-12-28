@@ -27,15 +27,17 @@ type Server struct {
 }
 
 // MCP returns the server with exactly the run, status, result and cancel tools.
-func (s *Server) MCP() *mcp.Server {
+// Calls in flight are canceled when ctx ends. The SDK does not do that: it keeps
+// a shutdown waiting for them, which for an upload can take minutes.
+func (s *Server) MCP(ctx context.Context) *mcp.Server {
 	m := mcp.NewServer(&mcp.Implementation{Name: "pane-cluster", Version: version.Version}, &mcp.ServerOptions{
 		Logger:                    s.Log,
 		SupportedProtocolVersions: protocolVersions(),
 	})
-	addTool(s, m, contract.ToolRun, "Test this worktree, including uncommitted changes, on the cluster.", s.run)
-	addTool(s, m, contract.ToolStatus, "Get a run's state, optionally waiting for it to change.", s.status)
-	addTool(s, m, contract.ToolResult, "Get a finished run's outcome and output.", s.result)
-	addTool(s, m, contract.ToolCancel, "Stop a run.", s.cancel)
+	addTool(ctx, s, m, contract.ToolRun, "Test this worktree, including uncommitted changes, on the cluster.", s.run)
+	addTool(ctx, s, m, contract.ToolStatus, "Get a run's state, optionally waiting for it to change.", s.status)
+	addTool(ctx, s, m, contract.ToolResult, "Get a finished run's outcome and output.", s.result)
+	addTool(ctx, s, m, contract.ToolCancel, "Stop a run.", s.cancel)
 	m.AddReceivingMiddleware(boundErrors)
 	return m
 }
@@ -52,13 +54,16 @@ type validator interface{ Validate() error }
 // addTool registers a tool whose reply is one text item and nothing else. The
 // output type is any and the output value nil, so the SDK adds no structured
 // content.
-func addTool[In validator](s *Server, m *mcp.Server, name, description string, h func(context.Context, In) (string, error)) {
+func addTool[In validator](shutdown context.Context, s *Server, m *mcp.Server, name, description string, h func(context.Context, In) (string, error)) {
 	schema, err := jsonschema.For[In](nil)
 	if err != nil {
 		panic(err) // the contract types are fixed
 	}
 	mcp.AddTool(m, &mcp.Tool{Name: name, Description: description, InputSchema: schema},
 		func(ctx context.Context, _ *mcp.CallToolRequest, in In) (*mcp.CallToolResult, any, error) {
+			ctx, cancel := context.WithCancel(ctx)
+			defer cancel()
+			defer context.AfterFunc(shutdown, cancel)()
 			err := in.Validate()
 			var text string
 			if err == nil {

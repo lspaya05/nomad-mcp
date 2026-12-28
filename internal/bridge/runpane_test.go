@@ -1,14 +1,18 @@
 package bridge
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
+	"net"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 )
 
 const fakeRunpane = "fake-runpane"
@@ -25,6 +29,12 @@ func TestMain(m *testing.M) {
 	if !named {
 		os.Exit(m.Run())
 	}
+	if len(args) == 2 && args[0] == "linger" {
+		linger(args[1])
+	}
+	if len(args) == 2 && args[0] == "hold" {
+		hold(args[1])
+	}
 	out, _ := json.Marshal(map[string]any{"args": args, "path": os.Getenv("PATH")})
 	fmt.Println(string(out))
 	if slices.Contains(args, "fail") {
@@ -32,6 +42,79 @@ func TestMain(m *testing.M) {
 		os.Exit(3)
 	}
 	os.Exit(0)
+}
+
+// linger starts a child that shares the output pipes and outlives a kill of the
+// process Run started, as the program behind a .cmd shim does.
+func linger(addr string) {
+	exe, err := os.Executable()
+	if err != nil {
+		os.Exit(1)
+	}
+	child := exec.Command(exe, fakeRunpane, "hold", addr)
+	child.Stdout, child.Stderr = os.Stdout, os.Stderr
+	_ = child.Run()
+	os.Exit(0)
+}
+
+// hold stays until the test sends a byte, and closes the connection on exit.
+func hold(addr string) {
+	conn, err := net.Dial("tcp", addr)
+	if err != nil {
+		os.Exit(1)
+	}
+	_, _ = conn.Write([]byte{'h'})
+	_, _ = conn.Read(make([]byte, 1))
+	os.Exit(0)
+}
+
+func TestRunpaneCancelDoesNotWaitForGrandchildren(t *testing.T) {
+	t.Parallel()
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	bin := fakeBin(t)
+	r, err := FindRunpane(func(string) (string, bool) { return bin, true })
+	if err != nil || r.waitDelay <= 0 {
+		t.Fatalf("no wait delay: %v", err)
+	}
+	r.waitDelay = 100 * time.Millisecond
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		_, err := r.Run(ctx, "linger", listener.Addr().String())
+		done <- err
+	}()
+	// A parallel test may dial this port after closing its own server on it, so
+	// wait for the connection that says it is the grandchild.
+	var conn net.Conn
+	for hello := []byte{0}; hello[0] != 'h'; {
+		if conn != nil {
+			_ = conn.Close()
+		}
+		if conn, err = listener.Accept(); err != nil {
+			t.Fatal(err)
+		}
+		_, _ = conn.Read(hello)
+	}
+	// Let the grandchild go, and wait until it has.
+	defer func() {
+		_, _ = conn.Write([]byte{0})
+		_, _ = conn.Read(make([]byte, 1))
+		_ = conn.Close()
+	}()
+	cancel()
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Error("a canceled command succeeded")
+		}
+	case <-time.After(30 * time.Second):
+		t.Error("Run waited for the grandchild")
+	}
 }
 
 func fakeBin(t *testing.T) string {

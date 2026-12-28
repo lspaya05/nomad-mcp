@@ -15,20 +15,26 @@ import (
 // EnvRunpaneBin is where Pane says its CLI is.
 const EnvRunpaneBin = "PANE_RUNPANE_BIN"
 
+const waitDelay = 5 * time.Second
+
 // Runpane runs Pane's CLI without a shell. The environment passes through
 // unchanged: runpane reads the caller's Session and tab from it.
-type Runpane struct{ bin string }
+type Runpane struct {
+	bin string
+	// waitDelay is how long after a cancel Run waits for the output pipes.
+	waitDelay time.Duration
+}
 
 // FindRunpane locates the CLI through PANE_RUNPANE_BIN, then PATH.
 func FindRunpane(lookup func(string) (string, bool)) (*Runpane, error) {
 	if p, ok := lookup(EnvRunpaneBin); ok && p != "" {
-		return &Runpane{bin: p}, nil
+		return &Runpane{bin: p, waitDelay: waitDelay}, nil
 	}
 	p, err := exec.LookPath("runpane")
 	if err != nil {
 		return nil, fmt.Errorf("runpane was not found: set %s or add it to PATH", EnvRunpaneBin)
 	}
-	return &Runpane{bin: p}, nil
+	return &Runpane{bin: p, waitDelay: waitDelay}, nil
 }
 
 // Run returns what the command printed. The error is non-nil for a failed exit,
@@ -39,7 +45,7 @@ func (r *Runpane) Run(ctx context.Context, args ...string) ([]byte, error) {
 		return nil, err
 	}
 	// A batch shim's child can outlive a canceled cmd.exe and hold the pipes.
-	cmd.WaitDelay = 5 * time.Second
+	cmd.WaitDelay = r.waitDelay
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
 	if err := cmd.Run(); err != nil {

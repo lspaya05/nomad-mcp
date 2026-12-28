@@ -287,3 +287,74 @@ func TestWorktreeRoot(t *testing.T) {
 		}
 	}
 }
+
+// One row for each pattern, so that dropping any of them fails.
+func TestIsSecret(t *testing.T) {
+	t.Parallel()
+	for path, want := range map[string]bool{
+		".env": true, "a/.ENVRC": true, ".netrc": true, "_netrc": true, ".npmrc": true, ".pypirc": true,
+		".git-credentials": true, ".htpasswd": true, "credentials.json": true, "id_rsa": true, "id_dsa": true,
+		"id_ecdsa": true, "id_ed25519": true, ".pgpass": true, "kubeconfig": true, "d/service-account.json": true,
+		"a.pem": true, "a.key": true, "a.p12": true, "a.pfx": true, "a.jks": true, "a.keystore": true,
+		"a.kdbx": true, "a.ppk": true, "prod.env": true, "deploy/secrets.env": true, "terraform.tfvars": true,
+		"terraform.tfstate": true, "terraform.tfstate.backup": true, ".env.local": true, "Prod.ENV": true,
+		".ssh/config": true, "home/.aws/x": true, ".gnupg/pubring": true,
+		".docker/config.json": true, "ci/.docker/config.json": true, ".kube/config": true, "x/.Kube/Config": true,
+
+		".env.example": false, ".env.sample": false, ".env.template": false, "example.env": false,
+		"sample.env": false, "template.env": false, "id_rsa.pub": false, "config.json": false,
+		"docker/config.json": false, "my.docker/config.json": false, "kube/config": false,
+		"environment.go": false, "keys/main.go": false,
+	} {
+		if got := isSecret(path); got != want {
+			t.Errorf("isSecret(%q) = %v", path, got)
+		}
+	}
+}
+
+func TestSnapshotIgnoresInheritedGitEnv(t *testing.T) {
+	t.Parallel()
+	dir, other := repo(t), repo(t)
+	write(t, dir, ".gitignore", "hidden\n")
+	write(t, dir, "hidden", "h")
+	write(t, dir, "mine", "m")
+	// The other repository's index tracks a file this one ignores, and it ignores
+	// a file this one has, so that using either of its parts shows.
+	write(t, other, "hidden", "t")
+	gitRun(t, other, "add", ".")
+	write(t, other, ".git/info/exclude", "mine\n")
+	for name, value := range map[string]string{
+		"GIT_DIR":        filepath.Join(other, ".git"),
+		"GIT_WORK_TREE":  other,
+		"GIT_INDEX_FILE": filepath.Join(other, ".git", "index"),
+		"GIT_COMMON_DIR": filepath.Join(other, ".git"),
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			b := builder(t, dir)
+			b.environ = append(os.Environ(), name+"="+value)
+			files, _ := unpack(t, build(t, b))
+			if got := slices.Sorted(maps.Keys(files)); !slices.Equal(got, []string{".gitignore", "mine"}) {
+				t.Errorf("files = %v", got)
+			}
+		})
+	}
+}
+
+func TestSnapshotRejectsSwappedFile(t *testing.T) {
+	t.Parallel()
+	dir := repo(t)
+	write(t, dir, "f", "first")
+	b := builder(t, dir)
+	// Another file of the same size takes the name after it was checked.
+	b.afterStat = func(string) {
+		write(t, dir, ".git/swap", "other")
+		if err := os.Rename(filepath.Join(dir, ".git", "swap"), filepath.Join(dir, "f")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := b.Build(t.Context()); contract.CodeOf(err) != contract.CodeInvalidArgument {
+		t.Errorf("err = %v", err)
+	}
+	assertEmpty(t, b.tempDir)
+}

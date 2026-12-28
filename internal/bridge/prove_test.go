@@ -36,6 +36,12 @@ type pane struct {
 	head                             string
 	submitOK, replied, ready         bool
 	reportAfter, overviewsSinceReply int
+
+	missing         bool
+	staleReport     bool
+	shell, agentTab string
+	panelType       string
+	onRepos         func()
 }
 
 func healthy() *pane {
@@ -66,18 +72,25 @@ func (p *pane) Run(_ context.Context, args ...string) ([]byte, error) {
 	defer p.mu.Unlock()
 	line := strings.Join(args, " ")
 	p.calls = append(p.calls, line)
+	line = strings.Replace(line, "workspace Linux-Box.local ", "workspace box ", 1)
 	after := func(flag string) string { return args[slices.Index(args, flag)+1] }
 	switch {
 	case strings.HasPrefix(line, "agent-context --command machines save"):
 		return []byte(p.preflight), nil
 	case strings.HasPrefix(line, "workspace box repos list"):
+		if hook := p.onRepos; hook != nil {
+			p.onRepos = nil
+			p.mu.Unlock()
+			hook()
+			p.mu.Lock()
+		}
 		return answer(map[string]any{"ok": true, "repos": []any{map[string]any{"id": 1, "name": "app", "path": "/home/someone/my app"}}}), nil
 	case strings.Contains(line, "cat-file"):
 		var err error
 		if p.hasRevision != 0 {
 			err = errors.New("exit")
 		}
-		return answer(map[string]any{"ok": p.hasRevision == 0, "exitCode": p.hasRevision, "stdout": ""}), err
+		return answer(map[string]any{"ok": p.hasRevision == 0, "exitCode": p.hasRevision, "stdout": "", "shell": p.shell}), err
 	case strings.HasPrefix(line, "workspace box panes create"):
 		p.name = after("--name")
 		if p.createLost {
@@ -91,11 +104,14 @@ func (p *pane) Run(_ context.Context, args ...string) ([]byte, error) {
 		}
 		return answer(map[string]any{"ok": true, "panes": panes}), nil
 	case strings.HasPrefix(line, "sessions overview --session sess-1"):
-		entry := map[string]any{"paneId": "pane-1", "machine": map[string]any{"label": p.machine, "state": p.machineState}}
+		entry := map[string]any{"paneId": "pane-1", "machine": map[string]any{"label": p.machine, "state": p.machineState}, "missing": p.missing}
 		if i := slices.IndexFunc(p.calls, func(c string) bool { return strings.Contains(c, "panels submit") }); i >= 0 {
 			if p.overviewsSinceReply++; p.overviewsSinceReply > p.reportAfter {
 				_, summary, _ := strings.Cut(p.calls[i], "--summary ")
 				summary, _, _ = strings.Cut(summary, " ")
+				if p.staleReport {
+					summary = "proof-exit-earlier"
+				}
 				entry["report"] = map[string]any{"state": "done", "summary": summary}
 			}
 		}
@@ -106,6 +122,12 @@ func (p *pane) Run(_ context.Context, args ...string) ([]byte, error) {
 		return answer(map[string]any{"ok": true, "panes": panes}), nil
 	case strings.Contains(line, "rev-parse HEAD"):
 		return answer(map[string]any{"ok": true, "exitCode": 0, "stdout": p.head + "\n"}), nil
+	case strings.HasPrefix(line, "workspace box panels list"):
+		panels := []any{}
+		if p.panelType != "" {
+			panels = append(panels, map[string]any{"panelId": "panel-1", "agentType": p.panelType})
+		}
+		return answer(map[string]any{"ok": true, "panels": panels, "agentTab": p.agentTab}), nil
 	case strings.HasPrefix(line, "workspace box panels submit"):
 		return answer(map[string]any{"ok": p.submitOK, "panelId": "panel-1"}), nil
 	case strings.HasPrefix(line, "workspace box panels wait"):
@@ -226,6 +248,7 @@ func TestProveStopsBeforeSendingText(t *testing.T) {
 		"missing from overview": {func(p *pane) { p.overview = 0 }, "0 times"},
 		"twice in overview":     {func(p *pane) { p.overview = 2 }, "2 times"},
 		"overview machine":      {func(p *pane) { p.machine = "laptop" }, "online"},
+		"pane marked missing":   {func(p *pane) { p.missing = true }, "online"},
 		"machine unreachable":   {func(p *pane) { p.machineState = "unreachable" }, "online"},
 		"wrong head":            {func(p *pane) { p.head = strings.Repeat("c", 40) }, "HEAD"},
 	} {
@@ -257,9 +280,10 @@ func TestProveTalkFailures(t *testing.T) {
 		change func(*pane)
 		want   string
 	}{
-		"input":  {func(p *pane) { p.submitOK = false }, "terminal input"},
-		"reply":  {func(p *pane) { p.replied = false }, "reply"},
-		"report": {func(p *pane) { p.reportAfter = 1000 }, "exit report"},
+		"input":                    {func(p *pane) { p.submitOK = false }, "terminal input"},
+		"reply":                    {func(p *pane) { p.replied = false }, "reply"},
+		"report":                   {func(p *pane) { p.reportAfter = 1000 }, "exit report"},
+		"report of an earlier run": {func(p *pane) { p.staleReport = true }, "exit report"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -332,5 +356,105 @@ func TestProveRefusesEarly(t *testing.T) {
 				t.Error("a pane was created")
 			}
 		})
+	}
+}
+
+func TestProveDoesNotLaunchAgainUnderAnotherSpelling(t *testing.T) {
+	t.Parallel()
+	for name, change := range map[string]func(*bridge.ProveConfig){
+		"machine": func(c *bridge.ProveConfig) { c.Machine = "Box" },
+		"repo":    func(c *bridge.ProveConfig) { c.Repo = "1" },
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			p := healthy()
+			p.association()["code"] = "ERR_OLD"
+			cfg, _ := config(t, p)
+			if err := bridge.Prove(t.Context(), cfg); err == nil {
+				t.Fatal("first run passed")
+			}
+			change(&cfg)
+			err := bridge.Prove(t.Context(), cfg)
+			if err == nil || !strings.Contains(err.Error(), "--machine box --repo app (pane pane-1)") || !strings.Contains(err.Error(), ".json") {
+				t.Errorf("err = %v", err)
+			}
+			if p.count("panes create") != 1 {
+				t.Errorf("calls = %q", p.calls)
+			}
+		})
+	}
+}
+
+// Of two runs that both find no launch record, only one may create.
+func TestProveConcurrentRunsLaunchOnce(t *testing.T) {
+	t.Parallel()
+	p := healthy()
+	p.submitOK = false
+	cfg, _ := config(t, p)
+	p.onRepos = func() { _ = bridge.Prove(t.Context(), cfg) }
+	if err := bridge.Prove(t.Context(), cfg); err == nil || !strings.Contains(err.Error(), "record the launch") {
+		t.Errorf("err = %v", err)
+	}
+	if n := p.count("panes create"); n != 1 {
+		t.Errorf("%d panes created", n)
+	}
+}
+
+// Pane names a saved label "Linux Box.local" while the command takes the name typed.
+func TestProveMatchesMachineAsPaneDoes(t *testing.T) {
+	t.Parallel()
+	p := healthy()
+	p.machine = "linux_box"
+	p.association()["machine"] = "Linux Box"
+	p.submitOK = false
+	cfg, _ := config(t, p)
+	cfg.Machine = "Linux-Box.local"
+	if err := bridge.Prove(t.Context(), cfg); err == nil || !strings.Contains(err.Error(), "terminal input") {
+		t.Errorf("err = %v, want to get as far as terminal input", err)
+	}
+}
+
+func TestProveSlowSetup(t *testing.T) {
+	t.Parallel()
+	p := healthy()
+	delete(p.item, "panelId")
+	delete(p.item, "readiness")
+	p.item["agentTab"] = "pending"
+	cfg, _ := config(t, p)
+	var log strings.Builder
+	cfg.Log = &log
+	for range 2 {
+		if err := bridge.Prove(t.Context(), cfg); err == nil || !strings.Contains(err.Error(), "setup is still running") {
+			t.Fatalf("err = %v", err)
+		}
+	}
+	p.agentTab = "failed"
+	if err := bridge.Prove(t.Context(), cfg); err == nil || !strings.Contains(err.Error(), "never started the agent") {
+		t.Errorf("err = %v", err)
+	}
+	if p.count("panels submit") != 0 {
+		t.Fatal("text was sent without a tab")
+	}
+	p.agentTab, p.panelType = "", "claude"
+	if err := bridge.Prove(t.Context(), cfg); err != nil {
+		t.Fatalf("after setup: %v", err)
+	}
+	if p.count("panes create") != 1 || !strings.Contains(log.String(), "`runpane reply` is not tested") {
+		t.Errorf("calls = %q, log = %s", p.calls, log.String())
+	}
+}
+
+func TestProveRefusesCmdShellBeforeCreating(t *testing.T) {
+	t.Parallel()
+	for _, shell := range []string{"cmd", "CMD.exe"} {
+		p := healthy()
+		p.shell = shell
+		cfg, _ := config(t, p)
+		if err := bridge.Prove(t.Context(), cfg); err == nil || !strings.Contains(err.Error(), "cmd.exe") {
+			t.Errorf("%s: err = %v", shell, err)
+		}
+		if p.count("panes create") != 0 {
+			t.Errorf("%s: a pane was created", shell)
+		}
 	}
 }

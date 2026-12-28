@@ -9,6 +9,8 @@ import (
 	"io"
 	"log/slog"
 	"maps"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -96,7 +98,8 @@ func (w *wire) tool(name string, args any, limit int) reply {
 	return reply{res.Content[0].Text, res.IsError}
 }
 
-func connect(t *testing.T, s *bridge.Server, protocol string) *wire {
+// connectRaw starts the server without initializing the session.
+func connectRaw(t *testing.T, s *bridge.Server) *wire {
 	t.Helper()
 	serverIn, clientOut := io.Pipe()
 	clientIn, serverOut := io.Pipe()
@@ -104,7 +107,7 @@ func connect(t *testing.T, s *bridge.Server, protocol string) *wire {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		_ = s.MCP().Run(ctx, &mcp.IOTransport{Reader: serverIn, Writer: serverOut})
+		_ = s.MCP(ctx).Run(ctx, &mcp.IOTransport{Reader: serverIn, Writer: serverOut})
 	}()
 	t.Cleanup(func() {
 		cancel()
@@ -112,7 +115,12 @@ func connect(t *testing.T, s *bridge.Server, protocol string) *wire {
 		_ = clientIn.Close()
 		<-done
 	})
-	w := &wire{t: t, in: clientOut, out: bufio.NewReader(clientIn)}
+	return &wire{t: t, in: clientOut, out: bufio.NewReader(clientIn)}
+}
+
+func connect(t *testing.T, s *bridge.Server, protocol string) *wire {
+	t.Helper()
+	w := connectRaw(t, s)
 	w.call("initialize", map[string]any{
 		"protocolVersion": protocol, "capabilities": map[string]any{},
 		"clientInfo": map[string]any{"name": "test", "version": "1"},
@@ -246,6 +254,79 @@ func TestToolsEndToEnd(t *testing.T) {
 				t.Errorf("cancel = %+v", got)
 			}
 		})
+	}
+}
+
+// A client may name the newer protocol on a call without initializing. The
+// server must refuse, or the result would break the reply limits.
+func TestNewerProtocolIsRefused(t *testing.T) {
+	t.Parallel()
+	s, _, _ := newServer(t)
+	w := connectRaw(t, s)
+	w.send(map[string]any{"id": 1, "method": "tools/call", "params": map[string]any{
+		"name": "cancel", "arguments": map[string]any{"run_id": contract.NewRunID([16]byte{1})},
+		"_meta": map[string]any{
+			"io.modelcontextprotocol/protocolVersion":    "2026-07-28",
+			"io.modelcontextprotocol/clientInfo":         map[string]any{"name": "test", "version": "1"},
+			"io.modelcontextprotocol/clientCapabilities": map[string]any{},
+		},
+	}})
+	line, err := w.out.ReadBytes('\n')
+	if err != nil {
+		t.Fatal(err)
+	}
+	var resp struct{ Error struct{ Code int } }
+	if err := json.Unmarshal(line, &resp); err != nil || resp.Error.Code != -32022 {
+		t.Errorf("answer = %s", line)
+	}
+}
+
+func TestRunRemovesItsArchive(t *testing.T) {
+	t.Parallel()
+	for name, fail := range map[string]error{"success": nil, "upload fails": errors.New("no")} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			s, hub, _ := newServer(t)
+			temp := t.TempDir()
+			builder := bridge.NewSnapshotBuilder(worktree(t))
+			builder.SetTempDir(temp)
+			s.Snapshots = builder
+			hub.FailNext(fail)
+			got := connect(t, s, "2025-11-25").tool("run", map[string]any{"request_id": "a", "template": "go", "profile": "small"}, contract.MaxStatusReply)
+			if got.isError != (fail != nil) {
+				t.Errorf("run = %+v", got)
+			}
+			if left, err := os.ReadDir(temp); err != nil || len(left) != 0 {
+				t.Errorf("left %v, %v", left, err)
+			}
+		})
+	}
+}
+
+// The hub names the earlier run when a request ID comes back with changed files,
+// which is how an agent that lost the first answer finds it.
+func TestRequestConflictMessageIsShown(t *testing.T) {
+	t.Parallel()
+	message := "request_id already used by run " + contract.NewRunID([16]byte{7})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		if r.Method == http.MethodPut {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		w.WriteHeader(http.StatusConflict)
+		_ = json.NewEncoder(w).Encode(contract.ErrorResponse{Error: *contract.NewError(contract.CodeRequestConflict, message)})
+	}))
+	t.Cleanup(srv.Close)
+	s, _, _ := newServer(t)
+	hub, err := bridge.NewHTTPClient(srv.URL, "t", "pane:p", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.Hub = hub
+	got := connect(t, s, "2025-11-25").tool("run", map[string]any{"request_id": "a", "template": "go", "profile": "small"}, contract.MaxStatusReply)
+	if !got.isError || got.text != "REQUEST_CONFLICT: "+message {
+		t.Errorf("run = %+v", got)
 	}
 }
 

@@ -47,7 +47,8 @@ type snapshotLimits struct {
 // SnapshotBuilder archives a Git worktree as contract's routes describe.
 type SnapshotBuilder struct {
 	root      string
-	tempDir   string // empty for the system's
+	tempDir   string   // empty for the system's
+	environ   []string // nil for the process's
 	limits    snapshotLimits
 	afterStat func(path string) // tests change files here
 }
@@ -80,7 +81,11 @@ const (
 func (b *SnapshotBuilder) git(ctx context.Context, args ...string) ([]byte, error) {
 	cmd := exec.CommandContext(ctx, "git", append([]string{"-C", b.root}, args...)...)
 	// An inherited GIT_DIR or index would list another repository's files.
-	cmd.Env = slices.DeleteFunc(os.Environ(), func(kv string) bool {
+	environ := b.environ
+	if environ == nil {
+		environ = os.Environ()
+	}
+	cmd.Env = slices.DeleteFunc(slices.Clone(environ), func(kv string) bool {
 		name, _, _ := strings.Cut(kv, "=")
 		switch strings.ToUpper(name) {
 		case "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR":
@@ -323,11 +328,14 @@ func (l *limitedWriter) Write(p []byte) (int, error) {
 var (
 	secretNames = []string{
 		".env", ".envrc", ".netrc", "_netrc", ".npmrc", ".pypirc", ".git-credentials", ".htpasswd",
-		"credentials.json", "id_rsa", "id_dsa", "id_ecdsa", "id_ed25519",
+		"credentials.json", "id_rsa", "id_dsa", "id_ecdsa", "id_ed25519", ".pgpass", "kubeconfig",
+		"service-account.json",
 	}
-	secretSuffixes = []string{".pem", ".key", ".p12", ".pfx", ".jks", ".keystore", ".kdbx", ".tfstate"}
+	secretSuffixes = []string{".pem", ".key", ".p12", ".pfx", ".jks", ".keystore", ".kdbx", ".ppk", ".env", ".tfvars", ".tfstate", ".tfstate.backup"}
 	secretDirs     = []string{".ssh", ".aws", ".gnupg"}
-	envExamples    = []string{".env.example", ".env.sample", ".env.template"}
+	// secretFiles are names that are secret only in one folder, at any depth.
+	secretFiles = []string{".docker/config.json", ".kube/config"}
+	envExamples = []string{".env.example", ".env.sample", ".env.template", "example.env", "sample.env", "template.env"}
 )
 
 func isSecret(p string) bool {
@@ -336,8 +344,13 @@ func isSecret(p string) bool {
 	if slices.ContainsFunc(parts[:len(parts)-1], func(d string) bool { return slices.Contains(secretDirs, d) }) {
 		return true
 	}
-	if strings.HasPrefix(base, ".env.") {
-		return !slices.Contains(envExamples, base)
+	if slices.Contains(envExamples, base) {
+		return false
+	}
+	lower := "/" + strings.Join(parts, "/")
+	if strings.HasPrefix(base, ".env.") ||
+		slices.ContainsFunc(secretFiles, func(f string) bool { return strings.HasSuffix(lower, "/"+f) }) {
+		return true
 	}
 	return slices.Contains(secretNames, base) ||
 		slices.ContainsFunc(secretSuffixes, func(s string) bool { return strings.HasSuffix(base, s) })

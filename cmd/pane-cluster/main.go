@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"syscall"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
@@ -29,7 +30,7 @@ const usage = `usage:
 `
 
 func main() {
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	code := run(ctx, os.Args[1:], os.Stdout, os.Stderr)
 	stop()
 	os.Exit(code)
@@ -98,13 +99,13 @@ func serve(ctx context.Context, args []string, stderr io.Writer) error {
 		return err
 	}
 	server := &bridge.Server{Hub: hub, Snapshots: bridge.NewSnapshotBuilder(root), Log: slog.New(slog.NewTextHandler(stderr, nil))}
-	return server.MCP().Run(ctx, &mcp.StdioTransport{})
+	return server.MCP(ctx).Run(ctx, &mcp.StdioTransport{})
 }
 
 func prove(ctx context.Context, args []string, stderr io.Writer) error {
 	cfg := bridge.ProveConfig{SessionID: os.Getenv(contract.EnvOrchestrationSessionID), Clock: clock.System{}, Log: stderr}
 	f := flag.NewFlagSet("prove", flag.ContinueOnError)
-	f.StringVar(&cfg.Machine, "machine", "", "machine name from `runpane workspace list`")
+	f.StringVar(&cfg.Machine, "machine", "", "machine name from `runpane workspace list`; if Pane saved it under another label, the label")
 	f.StringVar(&cfg.Repo, "repo", "", "saved repository on that machine")
 	f.StringVar(&cfg.Agent, "agent", "", "claude or codex")
 	f.StringVar(&cfg.Revision, "revision", "", "full commit SHA")

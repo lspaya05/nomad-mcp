@@ -37,7 +37,7 @@ func (p *prover) writeCapture() error {
 	}
 	delete(known, "")
 	for i, c := range p.captured {
-		data := sanitize(c.data, known)
+		data := sanitize(c.data, known, p.paneID)
 		name := fmt.Sprintf("%02d-%s.json", i+1, c.step)
 		if err := os.WriteFile(filepath.Join(p.OutDir, name), data, 0o600); err != nil {
 			return err
@@ -58,11 +58,20 @@ var (
 	plainKey  = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9]{0,40}$`)
 )
 
+// otherPane reports whether v describes a Pane other than the proof's.
+func otherPane(v any, own string) bool {
+	m, _ := v.(map[string]any)
+	id, ok := m["paneId"].(string)
+	return ok && id != own
+}
+
 // sanitize keeps the shape of a JSON document and only what is known to be safe:
 // numbers, booleans, fixed words and placeholders for the proof's own IDs. Any
 // other string, which may hold a host, path, user or tailnet name, is replaced.
-// Removing by allowlist cannot miss a field that a newer Pane adds.
-func sanitize(data []byte, known map[string]string) []byte {
+// Removing by allowlist cannot miss a field that a newer Pane adds. Entries of
+// other Panes are dropped, and so is every "data" value, which is a worker's own
+// JSON with its own keys.
+func sanitize(data []byte, known map[string]string, ownPane string) []byte {
 	var v any
 	if json.Unmarshal(data, &v) != nil {
 		return []byte("\"<not JSON>\"\n")
@@ -77,10 +86,15 @@ func sanitize(data []byte, known map[string]string) []byte {
 				if !plainKey.MatchString(k) {
 					name = "<key>"
 				}
+				if k == "data" {
+					out[name] = "<data>"
+					continue
+				}
 				out[name] = walk(k, child)
 			}
 			return out
 		case []any:
+			v = slices.DeleteFunc(v, func(child any) bool { return otherPane(child, ownPane) })
 			for i, child := range v {
 				v[i] = walk(key, child)
 			}

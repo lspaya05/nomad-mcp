@@ -267,6 +267,34 @@ func TestSnapshotProblemsAreInfraErrors(t *testing.T) {
 	}
 }
 
+// A lost answer to the result upload is followed by a 409 for the repeat, which
+// means it arrived. A 409 at once means it did not.
+func TestResultAlreadyFinished(t *testing.T) {
+	t.Parallel()
+	for name, c := range map[string]struct {
+		statuses  []int
+		delivered bool
+	}{
+		"repeated": {[]int{500, 409}, true},
+		"at once":  {[]int{409}, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			h := newHub(t, archive(t, goodSnapshot...))
+			h.status["result"] = c.statuses
+			cfg := config(t, h, "pass")
+			cfg.Clock = instantClock{}
+			err := Run(t.Context(), cfg)
+			if (err == nil) != c.delivered {
+				t.Errorf("err = %v", err)
+			}
+			if n := len(slices.DeleteFunc(h.seen(), func(r string) bool { return r != "result" })); n != len(c.statuses) {
+				t.Errorf("%d result uploads", n)
+			}
+		})
+	}
+}
+
 // awaitKilled fails if the fake go's child process outlives the run. Only unix
 // has process groups; the runner runs on Linux.
 func awaitKilled(t *testing.T, h *hub) {

@@ -29,10 +29,21 @@ const (
 
 var errCrash = errors.New("simulated crash")
 
-// Reconcile advances every unfinished run one step. Sent runs are driven side by
-// side, so one slow scheduler call does not hold up the others. Pending runs go
-// one at a time, oldest first.
+// pendingKey marks the pending runs as being driven. No run has this ID.
+const pendingKey = ""
+
+// Reconcile advances every unfinished run one step and waits for that.
 func (h *Hub) Reconcile(ctx context.Context) {
+	var wg sync.WaitGroup
+	h.reconcile(ctx, &wg)
+	wg.Wait()
+}
+
+// reconcile starts a step for every unfinished run that is not being driven
+// already, and returns without waiting, so that a hanging scheduler call holds up
+// no other run. Sent runs are driven side by side, at most parallelRuns at once.
+// Pending runs go one at a time, oldest first.
+func (h *Hub) reconcile(ctx context.Context, wg *sync.WaitGroup) {
 	pending, active, err := h.store.work(ctx)
 	if err != nil {
 		if ctx.Err() == nil {
@@ -48,21 +59,42 @@ func (h *Hub) Reconcile(ctx context.Context) {
 			h.log.Warn("run not advanced; will retry", "run", id, "err", err)
 		}
 	}
-	var wg sync.WaitGroup
-	wg.Go(func() {
-		for _, id := range pending {
-			try(id)
-		}
-	})
-	slots := make(chan struct{}, parallelRuns)
-	for _, id := range active {
-		slots <- struct{}{}
+	if h.claimDriving(pendingKey) {
 		wg.Go(func() {
-			defer func() { <-slots }()
+			defer h.doneDriving(pendingKey)
+			for _, id := range pending {
+				try(id)
+			}
+		})
+	}
+	for _, id := range active {
+		if !h.claimDriving(id) {
+			continue
+		}
+		wg.Go(func() {
+			defer h.doneDriving(id)
+			h.slots <- struct{}{}
+			defer func() { <-h.slots }()
 			try(id)
 		})
 	}
-	wg.Wait()
+}
+
+// claimDriving reports whether nothing drives key yet, and marks it if so.
+func (h *Hub) claimDriving(key string) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.driving[key] {
+		return false
+	}
+	h.driving[key] = true
+	return true
+}
+
+func (h *Hub) doneDriving(key string) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	delete(h.driving, key)
 }
 
 func (h *Hub) advance(ctx context.Context, runID string) error {

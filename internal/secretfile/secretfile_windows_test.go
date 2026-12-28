@@ -1,4 +1,4 @@
-package bridge
+package secretfile
 
 import (
 	"os/exec"

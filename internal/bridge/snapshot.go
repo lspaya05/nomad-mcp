@@ -331,7 +331,7 @@ var (
 		"credentials.json", "id_rsa", "id_dsa", "id_ecdsa", "id_ed25519", ".pgpass", "kubeconfig",
 		"service-account.json",
 	}
-	secretSuffixes = []string{".pem", ".key", ".p12", ".pfx", ".jks", ".keystore", ".kdbx", ".ppk", ".env", ".tfvars", ".tfstate", ".tfstate.backup"}
+	secretSuffixes = []string{".pem", ".key", ".p12", ".pfx", ".jks", ".keystore", ".kdbx", ".ppk", ".env", ".tfvars", ".tfvars.json", ".tfstate", ".tfstate.backup"}
 	secretDirs     = []string{".ssh", ".aws", ".gnupg"}
 	// secretFiles are names that are secret only in one folder, at any depth.
 	secretFiles = []string{".docker/config.json", ".kube/config"}

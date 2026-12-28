@@ -41,8 +41,9 @@ const (
 
 // keySet caches Nomad's public keys.
 type keySet struct {
-	client *api.Client
-	clock  clock.Clock
+	client    *api.Client
+	namespace string // a token from any other is refused
+	clock     clock.Clock
 	// timeout bounds one fetch, during which other verifications wait.
 	timeout time.Duration
 
@@ -53,8 +54,8 @@ type keySet struct {
 	lastErr error
 }
 
-func newKeySet(client *api.Client, c clock.Clock) *keySet {
-	return &keySet{client: client, clock: c, timeout: fetchTimeout}
+func newKeySet(client *api.Client, namespace string, c clock.Clock) *keySet {
+	return &keySet{client: client, namespace: namespace, clock: c, timeout: fetchTimeout}
 }
 
 // key returns the public key with this ID, nil if Nomad has no such key.
@@ -180,7 +181,7 @@ func (s *keySet) verify(ctx context.Context, token string) (string, error) {
 	early := float64(now.Add(leeway).Unix())
 	if c.Expires == nil || *c.Expires <= float64(now.Add(-leeway).Unix()) ||
 		c.NotBefore > early || c.IssuedAt > early ||
-		!slices.Contains(c.Audience, audience) || c.Namespace != namespace || c.AllocationID == "" {
+		!slices.Contains(c.Audience, audience) || c.Namespace != s.namespace || c.AllocationID == "" {
 		return "", invalid
 	}
 	return c.AllocationID, nil

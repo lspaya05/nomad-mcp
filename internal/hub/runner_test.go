@@ -2,6 +2,7 @@ package hub_test
 
 import (
 	"bytes"
+	"context"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -13,6 +14,7 @@ import (
 
 	"github.com/lspaya05/nomad-mcp/internal/contract"
 	"github.com/lspaya05/nomad-mcp/internal/fakes"
+	"github.com/lspaya05/nomad-mcp/internal/hub"
 )
 
 func (e *env) download(id, digest, token string) *httptest.ResponseRecorder {
@@ -101,6 +103,38 @@ func TestRunnerCallsBeforeTheHubKnowsTheAllocation(t *testing.T) {
 			}
 			wantNoContent(t, e.putResult(id, token, passed))
 			e.wantState(id, contract.StatePassed)
+		})
+	}
+}
+
+// A token exists, so an allocation does too. While the scheduler does not show
+// it yet, the runner is told to try again rather than refused.
+func TestRunnerIsAskedToRetryWhileTheAllocationIsUnseen(t *testing.T) {
+	t.Parallel()
+	for name, point := range map[string]string{"child recorded": "recorded", "answer of the dispatch lost": "dispatched"} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			e := newEnv(t)
+			e.upload(e.token, archive)
+			e.hub.CrashAt(point)
+			id := decode[contract.RunResponse](t, e.trySubmit(e.token, scope, "req"), http.StatusOK).RunID
+			token := fakes.Token("alloc-child-1")
+
+			unseen := true
+			e.sched.onObserve = func(_ context.Context, _ string, o *hub.Observation) {
+				if unseen {
+					o.AllocationID, o.State = "", hub.ChildQueued
+				}
+			}
+			if point == "dispatched" { // the job list does not show the child either
+				e.sched.FailNext(fakes.MethodFindChild, hub.ErrChildNotFound)
+				wantCode(t, e.download(id, digestOf(archive), token), contract.CodeHubUnavailable)
+			}
+			wantCode(t, e.download(id, digestOf(archive), token), contract.CodeHubUnavailable)
+			unseen = false
+			if got := e.download(id, digestOf(archive), token); got.Code != http.StatusOK {
+				t.Fatalf("download = %d %s", got.Code, got.Body)
+			}
 		})
 	}
 }

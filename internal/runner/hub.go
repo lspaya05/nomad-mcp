@@ -42,6 +42,10 @@ const (
 
 var errRunFinished = errors.New("the run already finished")
 
+// errResent marks errRunFinished on a repeated request: an earlier attempt whose
+// answer was lost is what finished the run.
+var errResent = errors.New("sent again")
+
 // answer is a response the hub gave instead of doing what was asked.
 type answer struct {
 	status int
@@ -71,6 +75,9 @@ func (r *run) do(ctx context.Context, p phase, method, path, contentType string,
 		if method == http.MethodGet && attempt >= unauthorizedAttempts &&
 			errors.As(err, &a) && a.status == http.StatusUnauthorized {
 			retry = false
+		}
+		if attempt > 1 && errors.Is(err, errRunFinished) {
+			err = fmt.Errorf("%w: %w", errResent, err)
 		}
 		if !retry || waited+wait > p.waits {
 			return err

@@ -1,4 +1,4 @@
-package bridge
+package secretfile
 
 import (
 	"errors"
@@ -63,7 +63,7 @@ func checkPrivate(path string, _ fs.FileInfo) error {
 	}
 	// S-1-3-4 is OWNER RIGHTS.
 	allowed := map[string]bool{me: true, "S-1-5-18": true, "S-1-5-32-544": true, "S-1-3-4": true}
-	open := errors.New(`others can read it; run icacls <file> /inheritance:r /grant:r "%USERNAME%:F"`)
+	open := errors.New("others can read it; " + windowsRemedy)
 	if dacl == nil {
 		return open
 	}

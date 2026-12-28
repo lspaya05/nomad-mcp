@@ -26,28 +26,27 @@ import (
 const defaultListen = "127.0.0.1:8780"
 
 const usage = `usage:
-  hub serve [-data DIR] [-config FILE] [-listen ADDR]
+  hub serve [-data DIR] [-config FILE] [-listen ADDR] -hub-url URL
+            -nomad-addr URL -nomad-token-file FILE -nomad-ca FILE
+            -nomad-cert FILE -nomad-key FILE [-nomad-namespace NAME]
   hub client add [-data DIR] NAME
   hub client revoke [-data DIR] NAME
   hub version
 `
 
-// newScheduler builds the scheduler that serve uses. Integration fills it in with
-// internal/nomad.
-var newScheduler = func() (hub.Scheduler, error) {
-	return nil, errors.New("this build has no scheduler yet")
-}
-
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	code := run(ctx, os.Args[1:], os.Stdout, os.Stderr, newScheduler)
+	code := run(ctx, os.Args[1:], os.Stdout, os.Stderr, newNomad)
 	stop()
 	os.Exit(code)
 }
 
 var errUsage = errors.New("usage")
 
-func run(ctx context.Context, args []string, stdout, stderr io.Writer, scheduler func() (hub.Scheduler, error)) int {
+// schedulerFunc builds the scheduler that serve uses.
+type schedulerFunc func(settings) (hub.Scheduler, error)
+
+func run(ctx context.Context, args []string, stdout, stderr io.Writer, scheduler schedulerFunc) int {
 	var err error
 	switch {
 	case len(args) >= 1 && args[0] == "serve":
@@ -113,10 +112,12 @@ func client(ctx context.Context, verb string, args []string, stdout, stderr io.W
 	return nil
 }
 
-func serve(ctx context.Context, args []string, stderr io.Writer, scheduler func() (hub.Scheduler, error)) error {
+func serve(ctx context.Context, args []string, stderr io.Writer, scheduler schedulerFunc) error {
 	f := flag.NewFlagSet("serve", flag.ContinueOnError)
 	config := f.String("config", "", "policy file (default policy.json in the data directory)")
 	listen := f.String("listen", defaultListen, "address to listen on")
+	var nomadSettings settings
+	nomadSettings.register(f)
 	dir, err := flags(f, args, stderr)
 	if err != nil {
 		return err
@@ -135,7 +136,7 @@ func serve(ctx context.Context, args []string, stderr io.Writer, scheduler func(
 	if err != nil {
 		return err
 	}
-	sched, err := scheduler()
+	sched, err := scheduler(nomadSettings)
 	if err != nil {
 		return err
 	}

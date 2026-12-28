@@ -53,6 +53,10 @@ func TestMachineThatCannotBeAWorker(t *testing.T) {
 			if len(e.ran("sudo")) != 0 {
 				t.Error("worker setup ran")
 			}
+			// Nobody holds the code's certificate, so the hub must not warn about it.
+			if certs, err := e.store.Certificates(t.Context(), time.Now()); err != nil || len(certs) != 0 {
+				t.Errorf("certificates left on the hub: %+v %v", certs, err)
+			}
 		})
 	}
 }

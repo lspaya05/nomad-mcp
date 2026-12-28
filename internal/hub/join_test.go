@@ -210,6 +210,13 @@ func TestCertificateWarning(t *testing.T) {
 	if got := list(); len(got) != 1 || got[0].Client != "w-second" || days() != nil {
 		t.Fatalf("renewed: %+v", got)
 	}
+	// A machine that joined as a client only drops its own record, not another.
+	third := e.inviteWorker("w-third", strings.Repeat("c", 64), e.clock.Now().Add(365*day))
+	e.redeem(strings.Repeat("c", 64))
+	e.installed(third, "")
+	if got := list(); len(got) != 1 || got[0].Client != "w-second" {
+		t.Fatalf("client only: %+v", got)
+	}
 	// The hub's own certificate counts too.
 	e.hub.ServerCertExpiry = e.clock.Now().Add(3 * day)
 	if d := days(); d == nil || *d != 3 {

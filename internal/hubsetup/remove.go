@@ -93,7 +93,7 @@ func (s *Setup) Uninstall(ctx context.Context, yes, deleteData bool) error {
 	}
 	delete(rec.Made, madeNomad)
 	delete(rec.Made, madeHub)
-	rec.Done, rec.Renewing = map[string]bool{}, false
+	rec.Done, rec.Renewing, rec.Upgrading = map[string]bool{}, false, false
 	// The folders stay ours while something is kept in them.
 	if err := s.save(rec); err != nil {
 		return err

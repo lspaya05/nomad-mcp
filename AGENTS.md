@@ -60,6 +60,7 @@ This repository is public. Never commit personal emails, machine names, tailnet 
 
 - `install.sh` and `install.ps1` only detect the platform, download, compare the SHA-256 and run. Everything else is Go.
 - Setup records each thing before it creates it, never touches what it did not create, and continues on a rerun.
+- An upgrade never stops the hub: it records the target release, copies the database, replaces files and restarts the hub last.
 - The CA key and the Nomad management token are readable by root only. The hub service never gets the CA key.
 - **The join code is the one secret allowed on a command line**: it works once, is spent when `join` succeeds in reaching the hub and expires after 15 minutes. Nothing else secret goes into arguments.
 - Tests give setup a temporary root and fake programs. Never run `setup` or `join` for real while developing.

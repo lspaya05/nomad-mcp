@@ -119,6 +119,16 @@ func inviteStore(ctx context.Context, args []string, stdin io.Reader, stderr io.
 	return store.AddInvite(ctx, v, time.Now())
 }
 
+// dbCopy writes a copy of the database for an upgrade, as the hub's user.
+func dbCopy(ctx context.Context, args []string, stdout, stderr io.Writer) error {
+	f := flag.NewFlagSet("db-copy", flag.ContinueOnError)
+	dir, err := flags(f, args, stderr)
+	if err != nil {
+		return err
+	}
+	return hub.CopyDatabase(ctx, dir, stdout)
+}
+
 // certList prints the workers' certificates for `doctor`, as the hub's user.
 func certList(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	f := flag.NewFlagSet("cert-list", flag.ContinueOnError)

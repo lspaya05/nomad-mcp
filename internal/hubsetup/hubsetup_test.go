@@ -9,10 +9,12 @@ import (
 	"crypto/ed25519"
 	"crypto/sha256"
 	"crypto/x509"
+	"database/sql"
 	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
 	"errors"
+	"fmt"
 	"io"
 	"io/fs"
 	"math/big"
@@ -20,6 +22,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -69,6 +72,11 @@ type pi struct {
 	cmds     []system.Cmd
 	users    map[string]bool
 	units    map[string]bool // enabled services
+	pid      int             // of the running hub, 0 if it is stopped
+	lastPID  int
+	releases int // how often the release was fetched
+	slow     int // commands that Nomad does not answer after a restart
+	down     int
 	serve    map[string]string
 	linger   bool
 	boot     string // the management token Nomad was bootstrapped with
@@ -132,7 +140,7 @@ func newPi(t *testing.T) *pi {
 	}
 	p.setup = &Setup{
 		M: machine, Person: "sam", Self: self, Version: "v1.0.0", Now: func() time.Time { return testNow },
-		Release:  func(context.Context) (Release, error) { return p.rel, nil },
+		Release:  func(context.Context) (Release, error) { p.releases++; return p.rel, nil },
 		PortFree: func(addr string) bool { return !p.ports[addr] },
 	}
 	return p
@@ -209,8 +217,24 @@ func (p *pi) run(_ context.Context, c system.Cmd) ([]byte, error) {
 			}
 		case "enable":
 			p.units[args[len(args)-1]] = true
+			if slices.Contains(args, "--now") {
+				p.start(args[len(args)-1])
+			}
 		case "disable":
 			delete(p.units, args[len(args)-1])
+			p.stop(args[len(args)-1])
+		case "start":
+			p.start(args[1])
+		case "stop":
+			p.stop(args[1])
+		case "restart":
+			if args[1] == "nomad" {
+				p.down = p.slow
+			}
+			p.stop(args[1])
+			p.start(args[1])
+		case "show":
+			return []byte(strconv.Itoa(p.pid) + "\n"), nil
 		case "is-active":
 			if !p.units[args[1]] {
 				return nil, errors.New("inactive")
@@ -231,6 +255,17 @@ func (p *pi) run(_ context.Context, c system.Cmd) ([]byte, error) {
 	case "nomad":
 		return p.nomad(c)
 	case "runuser":
+		if i := slices.Index(args, "db-copy"); i >= 0 {
+			// Another user runs it, so it must be able to read the program.
+			program, err := os.ReadFile(args[i-1])
+			self, selfErr := os.ReadFile(p.setup.Self)
+			if err != nil || selfErr != nil || string(program) != string(self) {
+				return nil, fmt.Errorf("not this release's program: %v %v", err, selfErr)
+			}
+			var copied bytes.Buffer
+			err = hub.CopyDatabase(p.t.Context(), args[len(args)-1], &copied)
+			return copied.Bytes(), err
+		}
 		if slices.Contains(args, "cert-list") {
 			return json.Marshal(p.certs)
 		}
@@ -248,6 +283,48 @@ func (p *pi) run(_ context.Context, c system.Cmd) ([]byte, error) {
 		}
 	}
 	return nil, nil
+}
+
+// start is systemd starting the hub: nothing if it runs already, else whatever
+// program is installed.
+func (p *pi) start(unit string) {
+	if unit != "pane-cluster-hub" || p.pid != 0 {
+		return
+	}
+	p.lastPID++
+	p.pid = p.lastPID
+	program, err := p.setup.M.Read(hubBinary)
+	if err == nil {
+		err = p.setup.M.Write("/proc/"+strconv.Itoa(p.pid)+"/exe", program, 0o755)
+	}
+	if err != nil {
+		p.t.Error(err)
+	}
+}
+
+func (p *pi) stop(unit string) {
+	if unit == "pane-cluster-hub" {
+		p.pid = 0
+	}
+}
+
+// running is the program of the hub's process, or "".
+func (p *pi) running() string {
+	if p.pid == 0 {
+		return ""
+	}
+	data, err := p.setup.M.Read("/proc/" + strconv.Itoa(p.pid) + "/exe")
+	if err != nil {
+		p.t.Error(err)
+	}
+	return string(data)
+}
+
+func (p *pi) reboot() {
+	p.pid = 0
+	if p.units["pane-cluster-hub"] {
+		p.start("pane-cluster-hub")
+	}
 }
 
 func (p *pi) nomad(c system.Cmd) ([]byte, error) {
@@ -272,6 +349,10 @@ func (p *pi) nomad(c system.Cmd) ([]byte, error) {
 		return nil, nil
 	}
 	a := strings.Join(c.Args, " ")
+	if p.down > 0 {
+		p.down--
+		return nil, errors.New("connection refused")
+	}
 	// What Nomad knows is in its data directory and goes with it.
 	const state = nomadData + "/data/acl-state"
 	if !p.setup.M.Exists(state) {
@@ -498,7 +579,7 @@ func TestFailingProgramThenRerun(t *testing.T) {
 	t.Parallel()
 	for _, command := range []string{
 		"useradd", "tls ca create", "-server", "-cli", "gossip", "enable --now nomad", "acl bootstrap", "namespace apply",
-		"policy apply", "token create", "profile=large", "enable --now pane-cluster-hub", "serve --bg", "enable-linger",
+		"policy apply", "token create", "profile=large", "restart pane-cluster-hub", "serve --bg", "enable-linger",
 		"start user@", "invite-store", " join ",
 	} {
 		t.Run(command, func(t *testing.T) {
@@ -883,72 +964,335 @@ func (p *pi) hubProgram() string {
 	return string(data)
 }
 
+// addClient records a client in the hub's database and leaves it in the
+// write-ahead log, as a running hub does.
+func (p *pi) addClient(name string) {
+	p.t.Helper()
+	store, err := hub.OpenStore(p.t.Context(), p.setup.M.Path(dataDir))
+	if err != nil {
+		p.t.Fatal(err)
+	}
+	p.t.Cleanup(func() { store.Close() })
+	if _, err := store.AddClient(p.t.Context(), name); err != nil {
+		p.t.Fatal(err)
+	}
+}
+
+// copied reports whether the database copy made before version holds the client.
+func (p *pi) copied(version, client string) bool {
+	p.t.Helper()
+	path := p.setup.M.Path(rootDir + "/before-" + version + "/hub.db")
+	if _, err := os.Stat(path); err != nil {
+		return false
+	}
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		p.t.Fatal(err)
+	}
+	defer db.Close()
+	var n int
+	if err := db.QueryRow("SELECT count(*) FROM clients WHERE name = ?", client).Scan(&n); err != nil {
+		p.t.Fatal(err)
+	}
+	return n == 1
+}
+
+// hubAt is a finished hub of v1.0.0 with a client on it, and a line from v1.1.0.
+func hubAt(t *testing.T) *pi {
+	t.Helper()
+	p := newPi(t)
+	if err := p.up(true); err != nil {
+		t.Fatal(err)
+	}
+	p.addClient("c-kept")
+	p.newer("v1.1.0")
+	p.cmds = nil
+	p.out.Reset()
+	return p
+}
+
+const (
+	oldHub = "hub program"
+	newHub = "hub program v1.1.0"
+)
+
 func TestUpgradeByTheSetupLine(t *testing.T) {
 	t.Parallel()
-	for name, broken := range map[string]string{"at once": "", "after a failed job": "profile=large", "after a failed stop": "stop pane-cluster-hub"} {
-		t.Run(name, func(t *testing.T) {
+	p := hubAt(t)
+	m := p.setup.M
+	before, fetched := p.files(), p.releases
+	stale := rootDir + "/before-v1.1.0/hub.db-wal"
+	if err := m.Write(stale, []byte("of another try"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	p.answers = []bool{true} // asked once
+	if err := p.up(false); err != nil {
+		t.Fatal(err, p.out.String())
+	}
+	p.finished()
+	if p.hubProgram() != newHub || p.running() != newHub || !strings.Contains(p.out.String(), "upgraded to v1.1.0") {
+		t.Errorf("program %q, running %q:\n%s", p.hubProgram(), p.running(), p.out.String())
+	}
+	if !p.copied("v1.1.0", "c-kept") || m.Exists(stale) {
+		t.Errorf("the copy: %v, with the old log: %v", p.copied("v1.1.0", "c-kept"), m.Exists(stale))
+	}
+	if p.releases != fetched+1 {
+		t.Errorf("the release was fetched %d times", p.releases-fetched)
+	}
+	for _, want := range []string{nomadDir + "/nomad.hcl is kept as it is", "Upgrade"} {
+		if want != "Upgrade" && !strings.Contains(p.out.String(), want) {
+			t.Errorf("missing %q:\n%s", want, p.out.String())
+		}
+	}
+	if strings.Contains(p.out.String(), "differs") {
+		t.Errorf("the same config was called different:\n%s", p.out.String())
+	}
+	changes := strings.Join(p.changes(), "\n")
+	if !strings.Contains(changes, "restart pane-cluster-hub") || !strings.Contains(changes, "image="+p.rel.image) {
+		t.Errorf("changes:\n%s", changes)
+	}
+	// The hub is never stopped, nothing that does not need it is made again, and
+	// no code is spent.
+	for _, unwanted := range []string{"systemctl stop", "tls ", "gossip", "token create", "invite-store", "useradd", "restart nomad"} {
+		if strings.Contains(changes, unwanted) {
+			t.Errorf("an upgrade ran %q:\n%s", unwanted, changes)
+		}
+	}
+	for path, content := range p.files() {
+		kept := strings.HasSuffix(path, ".pem") || strings.HasSuffix(path, ".token") || path == nomadDir+"/nomad.hcl"
+		if kept && !strings.HasPrefix(path, "/proc/") && before[path] != content {
+			t.Errorf("%s changed", path)
+		}
+	}
+	// The same line again does nothing, and an older one is refused.
+	p.cmds = nil
+	if err := p.up(true); err != nil || len(p.changes()) != 0 {
+		t.Fatalf("rerun: %v %q", err, p.changes())
+	}
+	p.newer("v1.0.0")
+	if err := p.up(true); err == nil || !strings.Contains(err.Error(), "older") || len(p.changes()) != 0 {
+		t.Fatalf("older: %v %q", err, p.changes())
+	}
+	if err := p.setup.Uninstall(t.Context(), true, true); err != nil {
+		t.Fatal(err)
+	}
+	if m.Exists(hubBinary) || m.Exists(rootDir) {
+		t.Error("something was left")
+	}
+}
+
+// Killed before and after every step of an upgrade, with and without a reboot, a
+// hub keeps running, and the same, an older or a newer line does the right thing.
+func TestUpgradeKilledAnywhere(t *testing.T) {
+	t.Parallel()
+	points := []string{"before copy", "after copy"}
+	for _, step := range upgraded {
+		// Nomad is downloaded only for another version.
+		if step != "nomad" {
+			points = append(points, "before "+step, "after "+step)
+		}
+	}
+	for _, point := range points {
+		for _, reboot := range []bool{false, true} {
+			for _, line := range []string{"v1.1.0", "v1.0.0", "v1.2.0"} {
+				t.Run(fmt.Sprintf("%s, reboot %v, then %s", point, reboot, line), func(t *testing.T) {
+					t.Parallel()
+					p := hubAt(t)
+					killed := false
+					p.setup.fail = func(at string) error {
+						if at == point {
+							killed = true
+							return errors.New("killed")
+						}
+						return nil
+					}
+					if err := p.up(true); err == nil || !killed {
+						t.Fatalf("got %v", err)
+					}
+					p.setup.fail = nil
+					if reboot {
+						p.reboot()
+						// systemd starts whatever is installed.
+						if p.running() != p.hubProgram() {
+							t.Fatalf("after a reboot: %q", p.running())
+						}
+					} else if at := p.running(); at != oldHub && !(at == newHub && point == "after service") {
+						t.Fatalf("running %q", at)
+					}
+					if p.running() == "" {
+						t.Fatal("no hub is running")
+					}
+
+					want := "hub program " + line
+					if line != "v1.1.0" {
+						p.newer(line)
+					}
+					if line == "v1.0.0" {
+						p.cmds = nil
+						if err := p.up(true); err == nil || !strings.Contains(err.Error(), "older") || len(p.changes()) != 0 {
+							t.Fatalf("older: %v %q", err, p.changes())
+						}
+						p.newer("v1.1.0")
+						want = newHub
+					}
+					if err := p.up(true); err != nil {
+						t.Fatal(err, p.out.String())
+					}
+					p.finished()
+					if p.running() != want {
+						t.Errorf("running %q, want %q", p.running(), want)
+					}
+					if version := strings.TrimPrefix(want, "hub program "); !p.copied(version, "c-kept") {
+						t.Errorf("no copy of the database from before %s", version)
+					}
+					if rec, err := p.setup.load(); err != nil || rec.Upgrading {
+						t.Errorf("still upgrading: %v %v", rec.Upgrading, err)
+					}
+				})
+			}
+		}
+	}
+}
+
+// The copy from before an upgrade is taken again while the old hub still writes,
+// and never once the new one may have changed the database.
+func TestUpgradeCopiesTheOldHubsDatabase(t *testing.T) {
+	t.Parallel()
+	for point, wantLater := range map[string]bool{"before program": true, "after program": false} {
+		t.Run(point, func(t *testing.T) {
+			t.Parallel()
+			p := hubAt(t)
+			p.setup.fail = func(at string) error {
+				if at == point {
+					return errors.New("killed")
+				}
+				return nil
+			}
+			if err := p.up(true); err == nil {
+				t.Fatal("no error")
+			}
+			p.setup.fail = nil
+			p.addClient("c-later")
+			if err := p.up(true); err != nil {
+				t.Fatal(err, p.out.String())
+			}
+			if got := p.copied("v1.1.0", "c-later"); got != wantLater {
+				t.Errorf("the later client is in the copy: %v", got)
+			}
+		})
+	}
+}
+
+// A program that fails leaves a hub running, and the output says which.
+func TestFailingUpgradeSaysWhichHubRuns(t *testing.T) {
+	t.Parallel()
+	const old, updated = "The old hub is still running.", "The new hub (v1.1.0) is running."
+	for _, c := range []struct{ broken, says, runs string }{
+		{"db-copy", old, oldHub},
+		{"namespace apply", old, oldHub},
+		{"profile=large", old, oldHub},
+		{"restart pane-cluster-hub", old, oldHub},
+		{"after service", updated, newHub},
+		{"profile=large, then stopped", "The hub is not running.", ""},
+	} {
+		t.Run(c.broken, func(t *testing.T) {
+			t.Parallel()
+			p := hubAt(t)
+			switch broken, stopped := strings.CutSuffix(c.broken, ", then stopped"); {
+			case stopped:
+				p.broken, p.pid = broken, 0
+			case broken == "after service":
+				p.setup.fail = func(at string) error {
+					if at == broken {
+						return errors.New("it failed")
+					}
+					return nil
+				}
+			default:
+				p.broken = broken
+			}
+			err := p.up(true)
+			if err == nil || !strings.Contains(err.Error(), c.says) || !strings.Contains(err.Error(), "run the same line again") ||
+				strings.Contains(err.Error(), "nothing was changed") {
+				t.Fatalf("got %v", err)
+			}
+			if p.running() != c.runs {
+				t.Errorf("running %q", p.running())
+			}
+			p.setup.fail = nil
+			if err := p.up(true); err != nil {
+				t.Fatal(err, p.out.String())
+			}
+			p.finished()
+			if p.running() != newHub {
+				t.Errorf("running %q", p.running())
+			}
+		})
+	}
+}
+
+// A renewal that was interrupted is finished by a newer release too.
+func TestUpgradeAfterAnInterruptedRenewal(t *testing.T) {
+	t.Parallel()
+	for _, broken := range []string{"-server", "-cli", "restart nomad"} {
+		t.Run(broken, func(t *testing.T) {
 			t.Parallel()
 			p := newPi(t)
 			if err := p.up(true); err != nil {
 				t.Fatal(err)
 			}
-			m := p.setup.M
-			if err := m.Write(dataDir+"/hub.db", []byte("clients and runs"), 0o600); err != nil {
-				t.Fatal(err)
-			}
 			before := p.files()
-			p.newer("v1.1.0")
-			p.cmds, p.broken = nil, broken
-			p.out.Reset()
-			err := p.up(true)
-			if broken != "" {
-				if err == nil {
-					t.Fatal("the failure went unnoticed")
-				}
-				err = p.up(true)
+			p.setup.Now = func() time.Time { return testNow.AddDate(1, 0, -10) }
+			p.broken = broken
+			if err := p.up(true); err == nil {
+				t.Fatal("the failure went unnoticed")
 			}
-			if err != nil {
+			p.newer("v1.1.0")
+			p.cmds = nil
+			if err := p.up(true); err != nil {
 				t.Fatal(err, p.out.String())
 			}
 			p.finished()
-			if p.hubProgram() != "hub program v1.1.0" || !strings.Contains(p.out.String(), "upgraded to v1.1.0") {
-				t.Errorf("program %q:\n%s", p.hubProgram(), p.out.String())
+			if p.running() != newHub || !slices.Contains(p.changes(), "systemctl restart nomad") {
+				t.Errorf("running %q, changes %q", p.running(), p.changes())
 			}
-			if data, _ := m.Read(rootDir + "/before-v1.1.0/hub.db"); string(data) != "clients and runs" {
-				t.Errorf("backup %q", data)
-			}
-			changes := strings.Join(p.changes(), "\n")
-			if !strings.Contains(changes, "stop pane-cluster-hub") || !strings.Contains(changes, "image="+p.rel.image) {
-				t.Errorf("changes:\n%s", changes)
-			}
-			// Nothing that does not need it is made again, and no code is spent.
-			for _, unwanted := range []string{"tls ", "gossip", "token create", "invite-store", "useradd", "restart nomad"} {
-				if strings.Contains(changes, unwanted) {
-					t.Errorf("an upgrade ran %q:\n%s", unwanted, changes)
+			for _, path := range []string{nomadDir + "/tls/global-server-nomad.pem", configDir + "/cli.pem"} {
+				if p.files()[path] == before[path] {
+					t.Errorf("%s was not renewed", path)
 				}
 			}
-			for path, content := range p.files() {
-				kept := strings.HasSuffix(path, ".pem") || strings.HasSuffix(path, ".token") || path == dataDir+"/hub.db" || path == nomadDir+"/nomad.hcl"
-				if kept && before[path] != content {
-					t.Errorf("%s changed", path)
-				}
-			}
-			// The same line again does nothing, and an older one is refused.
-			p.cmds = nil
-			if err := p.up(true); err != nil || len(p.changes()) != 0 {
-				t.Fatalf("rerun: %v %q", err, p.changes())
-			}
-			p.newer("v1.0.0")
-			if err := p.up(true); err == nil || !strings.Contains(err.Error(), "older") || len(p.changes()) != 0 {
-				t.Fatalf("older: %v %q", err, p.changes())
-			}
-			if err := p.setup.Uninstall(t.Context(), true, true); err != nil {
-				t.Fatal(err)
-			}
-			if m.Exists(hubBinary) || m.Exists(rootDir) {
-				t.Error("something was left")
+			if rec, err := p.setup.load(); err != nil || rec.Renewing {
+				t.Errorf("still renewing: %v %v", rec.Renewing, err)
 			}
 		})
+	}
+}
+
+func TestUpgradeSaysAChangedNomadConfigIsNotApplied(t *testing.T) {
+	t.Parallel()
+	p := hubAt(t)
+	rec, err := p.setup.load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	// What an older release wrote there.
+	path := nomadDir + "/nomad.hcl"
+	written, err := p.setup.M.Read(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	older := strings.Replace(string(written), `job_gc_threshold = "4h"`, `job_gc_threshold = "8h"`, 1)
+	if err := p.setup.claim(&rec, path, []byte(older), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.up(true); err != nil {
+		t.Fatal(err, p.out.String())
+	}
+	if data, _ := p.setup.M.Read(path); string(data) != older {
+		t.Error("the config was replaced")
+	}
+	if !strings.Contains(p.out.String(), path+" is kept as it is") || !strings.Contains(p.out.String(), "differs") {
+		t.Errorf("not said:\n%s", p.out.String())
 	}
 }
 
@@ -972,6 +1316,9 @@ func TestUpgradeRestartsAChangedNomad(t *testing.T) {
 	if err := p.up(true); err == nil {
 		t.Fatal("the failure went unnoticed")
 	}
+	// A still newer line restarts it too, and waits for Nomad to answer again.
+	p.newer("v1.2.0")
+	p.slow = 3
 	p.cmds = nil
 	if err := p.up(true); err != nil {
 		t.Fatal(err, p.out.String())

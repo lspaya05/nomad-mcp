@@ -91,11 +91,13 @@ type record struct {
 	Owned  system.Owned    `json:"owned,omitempty"`
 	// Renewing means new certificates are not yet in place everywhere.
 	Renewing bool `json:"renewing,omitempty"`
-	// Version is the newest release that was put here, and Nomad the version of
-	// Nomad. Upgrading means a finished hub is moving to Version.
+	// Version is the newest release that setup began to put here, and Nomad the
+	// version of Nomad. Upgrading means a hub is moving to Version, and Copied is
+	// the release before which the database was last copied.
 	Version   string `json:"version,omitempty"`
 	Nomad     string `json:"nomad,omitempty"`
 	Upgrading bool   `json:"upgrading,omitempty"`
+	Copied    string `json:"copied,omitempty"`
 	// NomadRestart means a running Nomad has not yet taken a new program or unit.
 	NomadRestart bool `json:"nomad_restart,omitempty"`
 }
@@ -187,7 +189,8 @@ func (s *Setup) Run(ctx context.Context, yes bool) error {
 	if err := s.adopt(&rec); err != nil {
 		return err
 	}
-	if err := s.startUpgrade(ctx, &rec, yes); err != nil {
+	mv, err := s.startMove(&rec)
+	if err != nil {
 		return err
 	}
 	var rel Release
@@ -204,8 +207,9 @@ func (s *Setup) Run(ctx context.Context, yes bool) error {
 	if rel, err = s.check(ctx, &rec); err != nil {
 		return fmt.Errorf("nothing was changed: %w", err)
 	}
-	if rec.Upgrading {
-		yes = true // asked already
+	upgrade := mv != nil && mv.hub
+	finished := rec.Done["bridge"]
+	if upgrade {
 		fmt.Fprintln(s.M.Out, "This will replace:")
 	} else {
 		fmt.Fprintln(s.M.Out, "This will create:")
@@ -213,9 +217,20 @@ func (s *Setup) Run(ctx context.Context, yes bool) error {
 	for _, st := range todo {
 		fmt.Fprintln(s.M.Out, "  -", st.about)
 	}
+	if mv != nil {
+		s.keptConfig(rec.IP)
+	}
 	fmt.Fprintln(s.M.Out, "Other `tailscale serve` ports, Pane and Docker are not touched.")
+	question := "Continue?"
+	if upgrade {
+		if mv.copy {
+			fmt.Fprintln(s.M.Out, "The database is first copied to "+backupDir(s.Version)+". The hub keeps running until it is restarted at the end.")
+		}
+		question = "Upgrade the hub to " + s.Version + "?"
+		yes = yes || mv.agreed
+	}
 	if !yes {
-		ok, err := s.M.Confirm("Continue?")
+		ok, err := s.M.Confirm(question)
 		if err != nil {
 			return err
 		}
@@ -223,16 +238,42 @@ func (s *Setup) Run(ctx context.Context, yes bool) error {
 			return errors.New("nothing was changed")
 		}
 	}
+	// stopped adds, on an upgrade, which hub is left running.
+	stopped := func(what string, err error) error {
+		state := ""
+		if upgrade {
+			state = s.runningHub(context.WithoutCancel(ctx)) + " "
+		}
+		return fmt.Errorf("%s: %w\n%sFix this and run the same line again; it continues from here", what, err, state)
+	}
+	if upgrade {
+		// The release is recorded before anything changes.
+		if err := s.save(rec); err != nil {
+			return err
+		}
+		if mv.copy {
+			if err := s.copyStep(ctx, &rec); err != nil {
+				return stopped("copy the database", err)
+			}
+		}
+	}
 	for _, st := range todo {
 		if err := s.runStep(ctx, &rec, st); err != nil {
-			return fmt.Errorf("%s: %w\nFix this and run the same line again; it continues from here", st.about, err)
+			return stopped(st.about, err)
 		}
 		fmt.Fprintln(s.M.Out, "done:", st.about)
 	}
-	if rec.Upgrading {
-		rec.Upgrading = false
+	rec.Upgrading = false
+	if err := s.save(rec); err != nil {
+		return err
+	}
+	if finished {
 		fmt.Fprintln(s.M.Out, "The hub was upgraded to "+s.Version+".")
-		return s.save(rec)
+		// A renewal that was interrupted before the upgrade is finished now.
+		if rec.Renewing {
+			return s.upkeep(ctx, &rec, true)
+		}
+		return nil
 	}
 	line, err := s.invite(ctx, &rec, true)
 	if err != nil {
@@ -243,13 +284,29 @@ func (s *Setup) Run(ctx context.Context, yes bool) error {
 	return nil
 }
 
-func (s *Setup) runStep(ctx context.Context, rec *record, st step) error {
-	point := func(when string) error {
-		if s.fail == nil {
-			return nil
-		}
-		return s.fail(when + " " + st.name)
+// point lets tests abandon the run where a crash would.
+func (s *Setup) point(at string) error {
+	if s.fail == nil {
+		return nil
 	}
+	return s.fail(at)
+}
+
+func (s *Setup) copyStep(ctx context.Context, rec *record) error {
+	if err := s.point("before copy"); err != nil {
+		return err
+	}
+	if err := s.copyDatabase(ctx); err != nil {
+		return err
+	}
+	if err := s.point("after copy"); err != nil {
+		return err
+	}
+	rec.Copied = s.Version
+	return s.save(*rec)
+}
+
+func (s *Setup) runStep(ctx context.Context, rec *record, st step) error {
 	if st.name == "program" {
 		rec.Version = s.Version
 	}
@@ -259,13 +316,13 @@ func (s *Setup) runStep(ctx context.Context, rec *record, st step) error {
 	if err := s.save(*rec); err != nil {
 		return err
 	}
-	if err := point("before"); err != nil {
+	if err := s.point("before " + st.name); err != nil {
 		return err
 	}
 	if err := st.run(ctx, rec); err != nil {
 		return err
 	}
-	if err := point("after"); err != nil {
+	if err := s.point("after " + st.name); err != nil {
 		return err
 	}
 	rec.Done[st.name] = true
@@ -528,7 +585,7 @@ func (s *Setup) server(ctx context.Context, rec *record) error {
 		if err != nil {
 			return err
 		}
-		text := strings.NewReplacer("PI_TAILNET_IP", rec.IP, "GOSSIP_KEY", strings.TrimSpace(string(out))).Replace(deploy.NomadServer)
+		text := serverConfig(rec.IP, strings.TrimSpace(string(out)))
 		if err := s.claim(rec, config, []byte(text), 0o600); err != nil {
 			return err
 		}
@@ -544,6 +601,21 @@ func (s *Setup) server(ctx context.Context, rec *record) error {
 	}
 	if _, err := m.Do(ctx, "systemctl", "restart", "nomad"); err != nil {
 		return err
+	}
+	// The next step talks to Nomad at once.
+	if rec.Done["acl"] {
+		for try := 1; ; try++ {
+			_, err := s.management(ctx, "acl", "token", "self")
+			if err == nil {
+				break
+			}
+			if try == startTries {
+				return fmt.Errorf("Nomad does not answer after its restart (see `journalctl -u nomad`): %w", err)
+			}
+			if err := m.Wait(ctx, time.Second); err != nil {
+				return err
+			}
+		}
 	}
 	rec.NomadRestart = false
 	return nil
@@ -678,7 +750,13 @@ func (s *Setup) service(ctx context.Context, rec *record) error {
 	if err := s.chown(ctx, dataDir, dataDir+"/policy.json"); err != nil {
 		return err
 	}
-	return s.enable(ctx, "pane-cluster-hub")
+	// restart, not `enable --now`: that leaves a running hub on its old program.
+	for _, args := range [][]string{{"daemon-reload"}, {"enable", "pane-cluster-hub"}, {"restart", "pane-cluster-hub"}} {
+		if _, err := m.Do(ctx, "systemctl", args...); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (s *Setup) linger(ctx context.Context, rec *record) error {

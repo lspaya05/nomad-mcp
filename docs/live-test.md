@@ -147,7 +147,7 @@ Needs a published release, with the runner image public, and machines where the 
 - [ ] **Windows,** from the PowerShell line: it installs, offers to join as a client when the code is a worker's, and `pane-cluster doctor` works in a new window. Note what Smart App Control does.
 - [ ] **Updates** run while you are logged out on the Pi (`systemctl --user list-timers`).
 - [ ] **Certificates:** with the clock of a test hub set 11 months ahead, `doctor` warns on the Pi and the worker, a `run` reply says so, the setup line renews the hub and `invite --worker` renews the worker.
-- [ ] **Hub upgrade:** with a second release out, the setup line copies the database, the hub and jobs move to it, clients keep working, and the older line is refused.
+- [ ] **Hub upgrade:** with a second release out, the setup line copies the database while the hub runs, the hub and jobs move to it, clients keep working, and the older line is refused. Cut it off once (Ctrl-C, then again with a reboot): a hub keeps running and the same line finishes.
 - [ ] **Uninstall** on the worker, then on the Pi: services, the 8444 route and the programs are gone, other routes and Docker stay, and the history and certificates stay until you say otherwise.
 
 ## Removing everything

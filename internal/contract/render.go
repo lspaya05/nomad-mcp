@@ -135,8 +135,13 @@ func RenderCancel(r CancelResponse) string {
 func RenderStatus(r StatusResponse) string {
 	s := "run " + r.RunID + " " + string(r.State) + " " +
 		(time.Duration(r.ElapsedMS) * time.Millisecond).Round(time.Second).String()
+	reason := 320
+	if i := r.Spawn; i != nil {
+		reason = 160
+		s += spawnLines(*i)
+	}
 	if r.Reason != "" {
-		s += "\nreason: " + clip(r.Reason, 320)
+		s += "\nreason: " + clip(r.Reason, reason)
 	}
 	return clipReply(s, MaxStatusReply)
 }
@@ -156,6 +161,13 @@ func RenderError(err error) string {
 // within MaxFailureReply. When more text exists the last line gives its cursor.
 func RenderResult(r ResultResponse) string {
 	head := "run " + r.RunID + " " + string(r.State)
+	if r.Spawn != nil {
+		head += "\nspawn run: there is no test result. Use status; the work is in its Pane." + spawnLines(*r.Spawn)
+		if r.Reason != "" {
+			head += "\nreason: " + clip(r.Reason, 120)
+		}
+		return clipReply(head, MaxStatusReply)
+	}
 	if !r.State.Terminal() {
 		return clipReply(head+", not finished", MaxStatusReply)
 	}
@@ -203,6 +215,20 @@ func RenderResult(r ResultResponse) string {
 		shown += moreLine(Cursor{Source: SourceLog})
 	}
 	return clipReply(head+shown, MaxFailureReply)
+}
+
+// spawnLines names where a spawn run's work is.
+func spawnLines(i SpawnInfo) string {
+	s := ""
+	if i.Step != StepUnclaimed {
+		s += "\nstep: " + clip(string(i.Step), 16)
+	}
+	for _, v := range []struct{ label, value string }{{"host", i.Machine}, {"pane", i.PaneID}, {"tab", i.PanelID}} {
+		if v.value != "" {
+			s += "\n" + v.label + ": " + clip(v.value, 48)
+		}
+	}
+	return s
 }
 
 func moreLine(c Cursor) string { return "\nmore: cursor " + c.String() }

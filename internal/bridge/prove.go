@@ -271,7 +271,7 @@ func (p *prover) paneFor(ctx context.Context, name string) (createItem, error) {
 	if err := saveRecord(file, record, os.O_EXCL); err != nil {
 		return createItem{}, fmt.Errorf("record the launch: %w", err)
 	}
-	item, err := p.create(ctx, name, base, 0)
+	item, err := p.create(ctx, name, base)
 	if err != nil {
 		return createItem{}, errors.Join(fmt.Errorf("the launch of %q is uncertain; run again to look for it", name), err)
 	}
@@ -293,19 +293,13 @@ func (p *prover) paneFor(ctx context.Context, name string) (createItem, error) {
 	return item, nil
 }
 
-// create makes a Pane without a task. timeout is how long Pane may take to
-// answer; zero leaves it at Pane's default.
-func (p *prover) create(ctx context.Context, name, base string, timeout time.Duration) (createItem, error) {
+// create makes a Pane without a task.
+func (p *prover) create(ctx context.Context, name, base string) (createItem, error) {
 	var out struct {
 		Items []createItem `json:"items"`
 	}
-	args := p.remote("panes", "create", "--repo", p.Repo, "--name", name,
-		"--base-branch", base, "--agent", p.Agent, "--wait-ready", "--source", "agent", "--yes", "--json")
-	if timeout > 0 {
-		// Not "--timeout", which bounds only "--wait".
-		args = append(args, "--timeout-ms", strconv.FormatInt(timeout.Milliseconds(), 10))
-	}
-	err := p.call(ctx, "create", &out, args...)
+	err := p.call(ctx, "create", &out, p.remote("panes", "create", "--repo", p.Repo, "--name", name,
+		"--base-branch", base, "--agent", p.Agent, "--wait-ready", "--source", "agent", "--yes", "--json")...)
 	if err == nil && len(out.Items) != 1 {
 		err = errors.New("the create result does not name one pane")
 	}

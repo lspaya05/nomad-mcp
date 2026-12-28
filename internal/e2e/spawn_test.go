@@ -845,14 +845,7 @@ func TestCancel(t *testing.T) {
 			if got := c.status(id).State; got != contract.StateCanceling {
 				t.Fatalf("gave up too early: %s", got)
 			}
-			// Longer than a create may take, so a Pane can still appear.
-			c.clock.Advance(11 * time.Minute)
-			c.tick()
-			_, _, _ = p.Step(c.ctx, id)
-			if got := c.status(id).State; got != contract.StateCanceling {
-				t.Fatalf("gave up while a create could still be running: %s", got)
-			}
-			c.clock.Advance(5 * time.Minute)
+			c.clock.Advance(10 * time.Minute)
 			c.drive(p, id, ended)
 		},
 	} {
@@ -1252,7 +1245,7 @@ func randomOrder(t *testing.T, r *rand.Rand) {
 				events = append(events, event{"long stall", 1, func() {
 					c.clock.Advance(contract.ClaimLease)
 					step(1 - i)
-					c.clock.Advance(16 * time.Minute)
+					c.clock.Advance(11 * time.Minute)
 					step(1 - i)
 				}})
 			}

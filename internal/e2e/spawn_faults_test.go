@@ -173,7 +173,7 @@ func TestStalledBeforeCreate(t *testing.T) {
 					if another {
 						second := c.bridge()
 						c.pokes(second, id, 1)
-						c.clock.Advance(16 * time.Minute)
+						c.clock.Advance(10 * time.Minute)
 						c.pokes(second, id, 1)
 					}
 				}
@@ -228,7 +228,7 @@ func TestTurnedOffWithAReadyReservation(t *testing.T) {
 	c.noOrphan(id)
 }
 
-// A create may take the ten minutes it is given. The watcher renews its claim
+// A create may take the two minutes Pane gives it. The watcher renews its claim
 // all along, a cancel releases nothing before the Pane is known, and the Pane
 // then gets no task.
 func TestLongCreate(t *testing.T) {
@@ -242,12 +242,6 @@ func TestLongCreate(t *testing.T) {
 		<-release
 	}
 	p := c.bridge()
-	timeout := ""
-	p.before = func(call string) {
-		if _, after, ok := strings.Cut(call, "--timeout-ms "); ok && strings.Contains(call, "panes create") {
-			timeout = after
-		}
-	}
 	ctx, cancel := context.WithCancel(c.ctx)
 	p.Start(ctx)
 	defer p.Wait()
@@ -257,10 +251,7 @@ func TestLongCreate(t *testing.T) {
 	case <-c.ctx.Done():
 		t.Fatal("no create")
 	}
-	if timeout != "600000" {
-		t.Errorf("Pane was given %q ms to create", timeout)
-	}
-	beats := int(10 * time.Minute / contract.HeartbeatEvery)
+	beats := int(2 * time.Minute / contract.HeartbeatEvery)
 	for i := range beats {
 		if err := c.clock.AwaitWaiters(c.ctx, 1); err != nil {
 			t.Fatal(err)
@@ -296,6 +287,30 @@ func TestLongCreate(t *testing.T) {
 		t.Fatalf("%s, %d tasks", got, c.sent())
 	}
 	c.noOrphan(id)
+}
+
+// Setup that outlasts Pane's default create timeout answers with the Pane and no
+// tab. The Pane is in the Session, and gets the task once the tab is there.
+func TestSlowSetup(t *testing.T) {
+	t.Parallel()
+	c := newCluster(t, spawnPolicy)
+	c.world.setup = true
+	p := c.bridge()
+	p.before = func(call string) {
+		if strings.Contains(call, "--timeout") && strings.Contains(call, "panes create") {
+			t.Errorf("the create was given a timeout: %s", call)
+		}
+	}
+	id := c.spawn(p, "req")
+	if s := c.pokes(p, id, 5); s.State != contract.StateRunning || s.Spawn.Step != contract.StepCreated || c.sent() != 0 {
+		t.Fatalf("while setting up: %s step %q, %d tasks", s.State, s.Spawn.Step, c.sent())
+	}
+	c.world.finishSetup()
+	c.drive(p, id, atStep(contract.StepSent))
+	c.pokes(p, id, 3)
+	if c.sent() != 1 || c.world.creates[id] != 1 {
+		t.Fatalf("%d tasks, %d creates", c.sent(), c.world.creates[id])
+	}
 }
 
 // Only the agent the run started is closed, and a paused tab has not ended.

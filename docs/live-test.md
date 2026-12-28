@@ -140,7 +140,6 @@ Only Pane's source (v2.4.294) says the following, and `spawn` relies on each:
 
 - [ ] A Pane on another machine joins the Session only when `panes create` returns with its `paneId`. When making the worktree outlasts the create timeout (set a short `--timeout-ms` by hand on a large repository), the answer has no `paneId`, `panes list` shows it under `lateCreations` as `pending`, and the Pane never appears in `sessions overview`.
 - [ ] A setup script that outlasts the create timeout still answers with `paneId`, `agentTab: pending` and an association, and the task arrives once the tab exists.
-- [ ] `panes create --timeout-ms 600000` through `workspace MACHINE` waits that long: a setup script of five minutes answers with a `panelId`, over your real route (LAN, Tailscale or relay).
 - [ ] While setup runs, `panels list` says `agentTab: pending`. Afterwards the agent's tab has `openedBy: {source: agent}`, and a tab you open in the app with the same agent has none and gets no task.
 - [ ] `sessions overview` lists a member on an unreachable machine as `unreachable`, and each tab's `report` under `panels`.
 - [ ] After restarting Pane on the worker, `panels list` shows the agent's tab with `initialized: false`; the run stays. Resuming it shows `initialized: true`.

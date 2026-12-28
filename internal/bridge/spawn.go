@@ -29,13 +29,9 @@ type SpawnHub interface {
 const (
 	// watchEvery is how often a held run is looked at.
 	watchEvery = 5 * time.Second
-	// createTimeout is how long Pane may take to answer a create. A worktree that
-	// takes longer is made all the same, but its Pane never joins the Session.
-	createTimeout = 10 * time.Minute
 	// createSettle is how long a create whose answer was lost may still produce
-	// its Pane, which until Pane gives up waiting is listed nowhere. Only then
-	// does the absence of one mean there is none.
-	createSettle = createTimeout + 5*time.Minute
+	// its Pane. Only then does the absence of one mean there is none.
+	createSettle = 10 * time.Minute
 	// readyCheck bounds one wait for the agent, so that a cancel is not held up.
 	readyCheck = 5 * time.Second
 )
@@ -351,7 +347,7 @@ func (w *worker) launch(ctx context.Context) error {
 	case w.Clock.Now().Sub(recorded) >= contract.ClaimLease:
 		return w.end(ctx, contract.EndExited, "nothing was started: this bridge stalled before it could create the pane")
 	}
-	item, err := p.create(ctx, w.claim.RunID, base, createTimeout)
+	item, err := p.create(ctx, w.claim.RunID, base)
 	if err != nil {
 		return fmt.Errorf("the create answer is lost, looking for the pane next: %w", err)
 	}

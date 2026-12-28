@@ -303,7 +303,8 @@ Only a lead Session has the tool: `spawn(request_id, agent, repo, revision, task
 | No bridge claims the reservation within 60 s | `infra_error`. There is no second reservation. |
 | The Pane fails a check (wrong commit, not in this Session) | Its tab is closed without the task; `infra_error`. |
 | The bridge dies | The run is frozen. A bridge of the same lead Session and credential takes over after 30 s. Nothing is created or sent twice. |
-| The create answer is lost, or making the worktree (not running its setup script) takes over ten minutes | The Pane never joins the Session, so it gets no task: its tab is closed and the run ends `infra_error`. A new `request_id` starts over. |
+| The create answer is lost, or making the worktree (not running its setup script) outlasts Pane's create timeout of two minutes | The Pane never joins the Session, so it gets no task: its tab is closed and the run ends `infra_error`. A new `request_id` starts over. |
+| Worktree setup is slow | The task is sent once the agent has its tab, however long setup takes. |
 | You open another tab with the same agent in the Pane | It is never given the task or closed. |
 | The agent's tab is closed before the bridge has seen it, or two tabs could be it | Nothing is touched and the capacity stays held. Archive the Pane to release it. |
 | Whether the task arrived is unknown | It is never sent again. `status` says so; check the Pane. |
@@ -313,7 +314,7 @@ Only a lead Session has the tool: `spawn(request_id, agent, repo, revision, task
 
 **"Released" means the tab is gone, not that every process is.** Pane reaps a closed tab's processes after `panels close` has answered, and no `runpane` command shows when it has.
 
-**One window stays open.** A bridge checks its claim just before it asks Pane to create the Pane. If the machine then sleeps or hangs for over fifteen minutes before the request reaches Pane, another bridge ends the run first and the Pane appears afterwards, without a task or a reservation. Archive it.
+**One window stays open.** A bridge checks its claim just before it asks Pane to create the Pane. If the machine then sleeps or hangs for over ten minutes before the request reaches Pane, another bridge ends the run first and the Pane appears afterwards, without a task or a reservation. Archive it.
 
 **Only the lead's bridge watches.** While no lead Session tab is running, a finished worker keeps its capacity.
 

@@ -46,6 +46,8 @@ func TestPointerCollisions(t *testing.T) {
 				windows.CloseHandle(handle)
 			}
 		}
+		_, probe := os.ReadFile(path)
+		t.Logf("%s: share %d, a plain read while held: %v, path %s", name, tc.share, probe, path)
 		if err := tc.op(dir); err != nil {
 			t.Errorf("%s: %v", name, err)
 		}

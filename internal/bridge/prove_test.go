@@ -41,6 +41,7 @@ type pane struct {
 	staleReport     bool
 	shell, agentTab string
 	panelType       string
+	personOpened    bool // the listed tab is the person's
 	onRepos         func()
 }
 
@@ -124,8 +125,11 @@ func (p *pane) Run(_ context.Context, args ...string) ([]byte, error) {
 		return answer(map[string]any{"ok": true, "exitCode": 0, "stdout": p.head + "\n"}), nil
 	case strings.HasPrefix(line, "workspace box panels list"):
 		panels := []any{}
-		if p.panelType != "" {
+		if p.panelType != "" && p.personOpened {
 			panels = append(panels, map[string]any{"panelId": "panel-1", "agentType": p.panelType})
+		} else if p.panelType != "" {
+			panels = append(panels, map[string]any{"panelId": "panel-1", "agentType": p.panelType,
+				"openedBy": map[string]any{"source": "agent"}})
 		}
 		return answer(map[string]any{"ok": true, "panels": panels, "agentTab": p.agentTab}), nil
 	case strings.HasPrefix(line, "workspace box panels submit"):
@@ -420,7 +424,7 @@ func TestProveSlowSetup(t *testing.T) {
 	p := healthy()
 	delete(p.item, "panelId")
 	delete(p.item, "readiness")
-	p.item["agentTab"] = "pending"
+	p.item["agentTab"], p.agentTab = "pending", "pending"
 	cfg, _ := config(t, p)
 	var log strings.Builder
 	cfg.Log = &log
@@ -457,5 +461,23 @@ func TestProveRefusesCmdShellBeforeCreating(t *testing.T) {
 		if p.count("panes create") != 0 {
 			t.Errorf("%s: a pane was created", shell)
 		}
+	}
+}
+
+// A tab the person opened with the same agent is not the proof's.
+func TestProveLeavesThePersonsTabAlone(t *testing.T) {
+	t.Parallel()
+	p := healthy()
+	delete(p.item, "panelId")
+	delete(p.item, "readiness")
+	p.item["agentTab"] = "pending"
+	cfg, _ := config(t, p)
+	_ = bridge.Prove(t.Context(), cfg)
+	p.agentTab, p.panelType, p.personOpened = "", "claude", true
+	if err := bridge.Prove(t.Context(), cfg); err == nil || !strings.Contains(err.Error(), "has no tab") {
+		t.Errorf("err = %v", err)
+	}
+	if p.count("panels submit") != 0 {
+		t.Fatal("text was sent to the person's tab")
 	}
 }

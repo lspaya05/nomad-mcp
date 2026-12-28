@@ -299,17 +299,21 @@ Only a lead Session has the tool: `spawn(request_id, agent, repo, revision, task
 | The agent runs `runpane report --state done` or `failed` | The run ends `passed` or `failed` and the capacity is released. The Pane stays open. |
 | The agent quits to its shell without a report, or the tab or Pane is closed | `infra_error`, capacity released. |
 | The agent never reports and keeps running | The capacity stays held until you `cancel` or close the tab. |
-| Pane on the worker restarts | The capacity stays held: the tab has not ended and can be resumed. Resume it, or `cancel`. A Pane restart during worktree setup leaves no tab to close; use `spawn release`. |
+| Pane on the worker restarts | The capacity stays held: the tab has not ended and can be resumed. Resume it, or `cancel`. A Pane restart during worktree setup means the agent never starts: archive the Pane, and the run ends. |
 | No bridge claims the reservation within 60 s | `infra_error`. There is no second reservation. |
 | The Pane fails a check (wrong commit, not in this Session) | Its tab is closed without the task; `infra_error`. |
 | The bridge dies | The run is frozen. A bridge of the same lead Session and credential takes over after 30 s. Nothing is created or sent twice. |
-| The create answer is lost, or worktree setup outlasts Pane's create timeout | The Pane never joins the Session, so it gets no task: its tab is closed and the run ends `infra_error`. A new `request_id` starts over. |
+| The create answer is lost, or making the worktree (not running its setup script) takes over ten minutes | The Pane never joins the Session, so it gets no task: its tab is closed and the run ends `infra_error`. A new `request_id` starts over. |
+| You open another tab with the same agent in the Pane | It is never given the task or closed. |
+| The agent's tab is closed before the bridge has seen it, or two tabs could be it | Nothing is touched and the capacity stays held. Archive the Pane to release it. |
 | Whether the task arrived is unknown | It is never sent again. `status` says so; check the Pane. |
 | The reservation is lost under a live worker | The node takes no new work until that worker is gone. Nothing replaces it. |
 
+**Which tab is the worker.** The create answer names it. When setup is still running it cannot, and the bridge then takes the one tab marked as opened by an agent. An agent that you ask to open a tab with the same agent in that Pane leaves the same mark.
+
 **"Released" means the tab is gone, not that every process is.** Pane reaps a closed tab's processes after `panels close` has answered, and no `runpane` command shows when it has.
 
-**One window stays open.** A bridge checks its claim just before it asks Pane to create the Pane. If the machine then sleeps or hangs for over ten minutes before the request reaches Pane, another bridge ends the run first and the Pane appears afterwards, without a task or a reservation. Archive it.
+**One window stays open.** A bridge checks its claim just before it asks Pane to create the Pane. If the machine then sleeps or hangs for over fifteen minutes before the request reaches Pane, another bridge ends the run first and the Pane appears afterwards, without a task or a reservation. Archive it.
 
 **Only the lead's bridge watches.** While no lead Session tab is running, a finished worker keeps its capacity.
 

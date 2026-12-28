@@ -66,12 +66,33 @@ type panelState struct {
 	paused        bool
 	inputs        []string
 	report        string
+	// openedBy is ipc panelOpener: set for a tab Pane starts or an agent opens
+	// with "--source agent", and for none that the person opens in the app.
+	openedBy string
+	person   bool // opened by the person
 }
 
 // running is ipc panelToSummary: initialized and the launched command not exited.
 func (p *panelState) running() bool { return !p.uninitialized && !p.exited }
 
 var shas = strings.Repeat("ab", 20)
+
+// leadPanel is the lead's tab, $PANE_PANEL_ID of the create.
+const leadPanel = "panel-lead"
+
+// personOpens is the person opening a tab with the run's agent in each of its
+// Panes. It sorts ahead of Pane's own tab.
+func (w *world) personOpens() {
+	w.set(func() {
+		for _, p := range w.panes {
+			if p.ours {
+				if p.panels["0-person-"+p.id] == nil {
+					p.panels["0-person-"+p.id] = &panelState{agent: "codex", person: true}
+				}
+			}
+		}
+	})
+}
 
 func newWorld() *world {
 	w := &world{panes: map[string]*paneState{}, creates: map[string]int{}, sends: map[string]int{}}
@@ -174,6 +195,9 @@ func (w *world) Run(_ context.Context, args ...string) ([]byte, error) {
 		for _, id := range slices.Sorted(maps.Keys(p.panels)) {
 			panel := p.panels[id]
 			entry := obj{"panelId": id, "initialized": !panel.uninitialized, "running": panel.running()}
+			if panel.openedBy != "" {
+				entry["openedBy"] = obj{"source": "agent", "panelId": panel.openedBy}
+			}
 			if panel.agent != "" {
 				entry["agentType"] = panel.agent
 			} else {
@@ -185,6 +209,10 @@ func (w *world) Run(_ context.Context, args ...string) ([]byte, error) {
 			panels = append(panels, entry)
 		}
 		out := obj{"ok": true, "panels": panels}
+		// ipc panels:list settles a failed start once the Pane has any agent tab.
+		for _, panel := range p.panels {
+			p.agentFailed = p.agentFailed && panel.agent == ""
+		}
 		switch {
 		case p.pending:
 			out["agentTab"], out["agentTabReason"] = "pending", "This Pane is still being set up."
@@ -200,7 +228,7 @@ func (w *world) Run(_ context.Context, args ...string) ([]byte, error) {
 		if panel == nil {
 			break
 		}
-		if !p.ours {
+		if !p.ours || panel.person {
 			w.violations = append(w.violations, line)
 			break
 		}
@@ -225,7 +253,7 @@ func (w *world) Run(_ context.Context, args ...string) ([]byte, error) {
 		if panel == nil {
 			return reply(obj{"ok": true, "closed": false, "alreadyClosed": true})
 		}
-		if !p.ours || panel.agent == "" {
+		if !p.ours || panel.agent == "" || panel.person {
 			w.violations = append(w.violations, line)
 			break
 		}
@@ -264,7 +292,7 @@ func (w *world) create(name, base, agent string) ([]byte, error) {
 		// ipc createPaneItem, setup still running: no tab ID, no readiness.
 		p.pending, item["agentTab"] = true, "pending"
 	} else {
-		p.panels[panelID] = &panelState{agent: agent}
+		p.panels[panelID] = &panelState{agent: agent, openedBy: leadPanel}
 		item["panelId"], item["readiness"] = panelID, obj{"ok": true}
 	}
 	w.panes[id] = p
@@ -302,14 +330,34 @@ func (w *world) set(f func()) {
 }
 
 // restartApp is Pane restarting: no tab has a terminal until it is resumed, and
-// what it knew about tabs still coming is gone (ipc missingAgentTabs).
+// what it knew about tabs still coming is gone, so those never come (ipc
+// missingAgentTabs, launchAgentAfterSetup).
 func (w *world) restartApp(initialized bool) {
 	w.set(func() {
 		for _, p := range w.panes {
 			if p.ours {
+				if !initialized {
+					p.pending, p.agentFailed = false, false
+				}
 				for _, panel := range p.panels {
 					panel.uninitialized = !initialized
 				}
+			}
+		}
+	})
+}
+
+// archiveStranded is the person archiving Panes that have no agent tab of Pane's and
+// none coming.
+func (w *world) archiveStranded() {
+	w.set(func() {
+		for id, p := range w.panes {
+			has := p.pending
+			for _, panel := range p.panels {
+				has = has || panel.openedBy != ""
+			}
+			if p.ours && !has {
+				delete(w.panes, id)
 			}
 		}
 	})
@@ -327,7 +375,7 @@ func (w *world) agentTabsLocked() (tabs []*panelState) {
 	for _, id := range slices.Sorted(maps.Keys(w.panes)) {
 		p := w.panes[id]
 		for _, panel := range p.panels {
-			if p.ours && panel.agent != "" && !panel.exited {
+			if p.ours && panel.agent != "" && !panel.exited && !panel.person {
 				tabs = append(tabs, panel)
 			}
 		}
@@ -353,7 +401,7 @@ func (w *world) finishSetup() {
 		for _, p := range w.panes {
 			if p.pending {
 				p.pending = false
-				p.panels["panel-"+strings.TrimPrefix(p.id, "pane-")] = &panelState{agent: "codex"}
+				p.panels["panel-"+strings.TrimPrefix(p.id, "pane-")] = &panelState{agent: "codex", openedBy: leadPanel}
 			}
 		}
 	})

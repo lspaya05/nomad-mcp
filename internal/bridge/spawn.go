@@ -29,9 +29,13 @@ type SpawnHub interface {
 const (
 	// watchEvery is how often a held run is looked at.
 	watchEvery = 5 * time.Second
+	// createTimeout is how long Pane may take to answer a create. A worktree that
+	// takes longer is made all the same, but its Pane never joins the Session.
+	createTimeout = 10 * time.Minute
 	// createSettle is how long a create whose answer was lost may still produce
-	// its Pane. Only then does the absence of one mean there is none.
-	createSettle = 10 * time.Minute
+	// its Pane, which until Pane gives up waiting is listed nowhere. Only then
+	// does the absence of one mean there is none.
+	createSettle = createTimeout + 5*time.Minute
 	// readyCheck bounds one wait for the agent, so that a cancel is not held up.
 	readyCheck = 5 * time.Second
 )
@@ -347,7 +351,7 @@ func (w *worker) launch(ctx context.Context) error {
 	case w.Clock.Now().Sub(recorded) >= contract.ClaimLease:
 		return w.end(ctx, contract.EndExited, "nothing was started: this bridge stalled before it could create the pane")
 	}
-	item, err := p.create(ctx, w.claim.RunID, base)
+	item, err := p.create(ctx, w.claim.RunID, base, createTimeout)
 	if err != nil {
 		return fmt.Errorf("the create answer is lost, looking for the pane next: %w", err)
 	}
@@ -423,7 +427,7 @@ func (w *worker) find(ctx context.Context) error {
 			return w.close(ctx, "canceled")
 		}
 		return w.abort(ctx, contract.UpdateRequest{Step: contract.StepCreated, PaneID: p.paneID},
-			errors.New("the pane's setup was slow or the create answer was lost, so it never joined this Session; a new request_id starts over"))
+			errors.New("Pane was slow to make the pane or its answer was lost, so it never joined this Session; a new request_id starts over"))
 	}
 	if err := p.member(ctx); err != nil {
 		w.Log.Warn("spawn pane not adopted", "run", w.claim.RunID, "error", err)
@@ -454,6 +458,10 @@ func (w *worker) tab(ctx context.Context) (found bool, err error) {
 	panel, err := p.agentPanel(ctx)
 	if errors.Is(err, errSetupRunning) {
 		return false, w.note(ctx, "setup is still running, so the agent has no tab yet")
+	}
+	if errors.Is(err, errNoTab) || errors.Is(err, errSeveralTabs) {
+		// Nothing is guessed: the person can see which tab is which.
+		return false, w.note(ctx, err.Error()+". Archive the pane to release it")
 	}
 	if errors.Is(err, errNoAgent) {
 		return false, w.end(ctx, contract.EndExited, err.Error())

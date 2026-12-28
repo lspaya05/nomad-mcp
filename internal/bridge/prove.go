@@ -243,6 +243,8 @@ func (p *prover) base(ctx context.Context) (string, error) {
 
 var (
 	errSetupRunning = errors.New("setup is still running, so the agent has no tab yet; run again once it does")
+	errNoTab        = errors.New("the agent that Pane started has no tab: it was closed, or Pane restarted before it started")
+	errSeveralTabs  = errors.New("several tabs could be the agent that Pane started; none is touched")
 	errNoAgent      = errors.New("Pane never started the agent")
 )
 
@@ -269,7 +271,7 @@ func (p *prover) paneFor(ctx context.Context, name string) (createItem, error) {
 	if err := saveRecord(file, record, os.O_EXCL); err != nil {
 		return createItem{}, fmt.Errorf("record the launch: %w", err)
 	}
-	item, err := p.create(ctx, name, base)
+	item, err := p.create(ctx, name, base, 0)
 	if err != nil {
 		return createItem{}, errors.Join(fmt.Errorf("the launch of %q is uncertain; run again to look for it", name), err)
 	}
@@ -291,13 +293,19 @@ func (p *prover) paneFor(ctx context.Context, name string) (createItem, error) {
 	return item, nil
 }
 
-// create makes a Pane without a task.
-func (p *prover) create(ctx context.Context, name, base string) (createItem, error) {
+// create makes a Pane without a task. timeout is how long Pane may take to
+// answer; zero leaves it at Pane's default.
+func (p *prover) create(ctx context.Context, name, base string, timeout time.Duration) (createItem, error) {
 	var out struct {
 		Items []createItem `json:"items"`
 	}
-	err := p.call(ctx, "create", &out, p.remote("panes", "create", "--repo", p.Repo, "--name", name,
-		"--base-branch", base, "--agent", p.Agent, "--wait-ready", "--source", "agent", "--yes", "--json")...)
+	args := p.remote("panes", "create", "--repo", p.Repo, "--name", name,
+		"--base-branch", base, "--agent", p.Agent, "--wait-ready", "--source", "agent", "--yes", "--json")
+	if timeout > 0 {
+		// Not "--timeout", which bounds only "--wait".
+		args = append(args, "--timeout-ms", strconv.FormatInt(timeout.Milliseconds(), 10))
+	}
+	err := p.call(ctx, "create", &out, args...)
 	if err == nil && len(out.Items) != 1 {
 		err = errors.New("the create result does not name one pane")
 	}
@@ -384,12 +392,19 @@ func (p *prover) find(ctx context.Context, name, file string, data []byte) (crea
 	return *item, nil
 }
 
-// agentPanel finds the tab that Pane opened after setup.
+// agentPanel finds the tab that Pane opened after setup, for a create answer
+// that did not name it. Someone else may have opened a tab running the same
+// agent, so only a tab marked as opened by an agent counts, as Pane marks the
+// one it starts for a create with "--source agent", and only if just one does.
 func (p *prover) agentPanel(ctx context.Context) (string, error) {
 	var out struct {
 		Panels []struct {
 			PanelID   string `json:"panelId"`
 			AgentType string `json:"agentType"`
+			OpenedBy  *struct {
+				Source  string `json:"source"`
+				PanelID string `json:"panelId"`
+			} `json:"openedBy"`
 		} `json:"panels"`
 		AgentTab       string `json:"agentTab"`
 		AgentTabReason string `json:"agentTabReason"`
@@ -397,15 +412,31 @@ func (p *prover) agentPanel(ctx context.Context) (string, error) {
 	if err := p.call(ctx, "panels", &out, p.remote("panels", "list", "--pane", p.paneID, "--json")...); err != nil {
 		return "", err
 	}
-	if out.AgentTab == "failed" {
+	switch out.AgentTab {
+	case "failed":
 		return "", fmt.Errorf("%w: %s", errNoAgent, out.AgentTabReason)
+	case "pending":
+		return "", errSetupRunning
 	}
+	here := map[string]bool{}
 	for _, panel := range out.Panels {
-		if panel.AgentType == p.Agent && panel.PanelID != "" {
-			return panel.PanelID, nil
+		here[panel.PanelID] = true
+	}
+	var found []string
+	for _, panel := range out.Panels {
+		// An agent in this Pane opened its own tabs, not the one Pane started.
+		by := panel.OpenedBy
+		if panel.AgentType == p.Agent && panel.PanelID != "" && by != nil && by.Source == "agent" && !here[by.PanelID] {
+			found = append(found, panel.PanelID)
 		}
 	}
-	return "", errSetupRunning
+	switch len(found) {
+	case 0:
+		return "", errNoTab
+	case 1:
+		return found[0], nil
+	}
+	return "", errSeveralTabs
 }
 
 type listedPane struct {

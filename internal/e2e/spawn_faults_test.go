@@ -9,6 +9,7 @@ import (
 
 	"github.com/lspaya05/nomad-mcp/internal/contract"
 	"github.com/lspaya05/nomad-mcp/internal/fakes"
+	"github.com/lspaya05/nomad-mcp/internal/hub"
 )
 
 // pokes steps the bridge a few times, a few seconds apart.
@@ -172,7 +173,7 @@ func TestStalledBeforeCreate(t *testing.T) {
 					if another {
 						second := c.bridge()
 						c.pokes(second, id, 1)
-						c.clock.Advance(10 * time.Minute)
+						c.clock.Advance(16 * time.Minute)
 						c.pokes(second, id, 1)
 					}
 				}
@@ -227,8 +228,10 @@ func TestTurnedOffWithAReadyReservation(t *testing.T) {
 	c.noOrphan(id)
 }
 
-// The watcher renews its claim through a create that takes long.
-func TestHeartbeatKeepsALongCreate(t *testing.T) {
+// A create may take the ten minutes it is given. The watcher renews its claim
+// all along, a cancel releases nothing before the Pane is known, and the Pane
+// then gets no task.
+func TestLongCreate(t *testing.T) {
 	t.Parallel()
 	c := newCluster(t, spawnPolicy)
 	id := c.spawn(c.bridge(), "req")
@@ -239,6 +242,12 @@ func TestHeartbeatKeepsALongCreate(t *testing.T) {
 		<-release
 	}
 	p := c.bridge()
+	timeout := ""
+	p.before = func(call string) {
+		if _, after, ok := strings.Cut(call, "--timeout-ms "); ok && strings.Contains(call, "panes create") {
+			timeout = after
+		}
+	}
 	ctx, cancel := context.WithCancel(c.ctx)
 	p.Start(ctx)
 	defer p.Wait()
@@ -248,20 +257,45 @@ func TestHeartbeatKeepsALongCreate(t *testing.T) {
 	case <-c.ctx.Done():
 		t.Fatal("no create")
 	}
-	for range 3 * int(contract.ClaimLease/contract.HeartbeatEvery) {
+	if timeout != "600000" {
+		t.Errorf("Pane was given %q ms to create", timeout)
+	}
+	beats := int(10 * time.Minute / contract.HeartbeatEvery)
+	for i := range beats {
 		if err := c.clock.AwaitWaiters(c.ctx, 1); err != nil {
 			t.Fatal(err)
 		}
 		c.clock.Advance(contract.HeartbeatEvery)
+		if i == beats/2 {
+			c.cancel(id)
+			c.tick()
+		}
 	}
 	if err := c.clock.AwaitWaiters(c.ctx, 1); err != nil {
 		t.Fatal(err)
 	}
+	c.tick()
 	_, err := c.client(leadSession).Claim(c.ctx, id, contract.ClaimRequest{Holder: "ab"})
+	o, _ := c.sched.Observe(c.ctx, "child-1")
+	s := c.status(id)
 	close(release)
 	if contract.CodeOf(err) != contract.CodeClaimRefused {
 		t.Fatalf("another bridge took over: %v", err)
 	}
+	if s.State != contract.StateCanceling || o.State != hub.ChildRunning {
+		t.Fatalf("during the create: %s, reservation %v", s.State, o.State)
+	}
+	for !c.status(id).State.Terminal() {
+		if err := c.clock.AwaitWaiters(c.ctx, 1); err != nil {
+			t.Fatalf("stuck: %+v\n%s", c.status(id), c.logs)
+		}
+		c.tick()
+		c.clock.Advance(2 * time.Second)
+	}
+	if got := c.status(id).State; got != contract.StateCanceled || c.sent() != 0 {
+		t.Fatalf("%s, %d tasks", got, c.sent())
+	}
+	c.noOrphan(id)
 }
 
 // Only the agent the run started is closed, and a paused tab has not ended.
